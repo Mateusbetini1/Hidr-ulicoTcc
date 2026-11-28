@@ -191,28 +191,35 @@ test('texto vazio e reinício respondem sem chamar o Gemini', async (t) => {
   assert.equal(chamadas.gemini.length, 1);
 });
 
-test('resposta inválida ou indisponível do Gemini envia a mensagem padrão sem gravar histórico', async (t) => {
+test('resposta inválida ou indisponível do Gemini, mesmo após nova tentativa, envia a mensagem padrão', async (t) => {
   const env = ambiente();
   const falhas = [
     () => Response.json({}, { status: 500 }),
     () => Response.json({ candidates: [] }),
     () => respostaGemini('ok', { triage: { servico: 'outro' } }),
     () => respostaGemini('x'.repeat(701)),
-    () => respostaGemini('Tudo certo', { triage: triagem({ quantidade: 'x'.repeat(81) }) }),
     () => { throw new TypeError('rede'); },
   ];
-  const { chamadas, logs } = simularRede(t, { gemini: (_, n) => falhas[n - 1]() });
-  for (let i = 0; i < falhas.length; i++) await enviarMensagem(env, `wamid.${i}`, 'oi');
+  // Cada mensagem consulta o Gemini duas vezes: a primeira e a nova tentativa.
+  const { chamadas, logs } = simularRede(t, { gemini: (_, n) => falhas[Math.ceil(n / 2) - 1]() });
+  for (let i = 0; i < falhas.length; i++) await enviarMensagem(env, `wamid.${i}`, `mensagem ${i}`);
+  assert.equal(chamadas.gemini.length, 2 * falhas.length);
   assert.equal(chamadas.enviadas.length, falhas.length);
   assert.ok(chamadas.enviadas.every((e) => /não consegui responder/.test(e.texto)));
-  assert.equal(env.DB.linhas('conversas').length, 0);
-  assert.equal(logs.warn.length, falhas.length);
+  assert.equal(logs.warn.filter(([evento]) => evento === 'whatsapp_gemini_nova_tentativa').length, falhas.length);
+  assert.equal(logs.warn.filter(([evento]) => evento === 'whatsapp_gemini_falhou').length, falhas.length);
+  // Nada do que o cliente escreveu se perde: as mensagens sem resposta ficam juntas no histórico.
+  const historico = JSON.parse(env.DB.linhas('conversas')[0].mensagens);
+  assert.equal(historico.length, 1);
+  assert.equal(historico[0].role, 'user');
+  for (let i = 0; i < falhas.length; i++) assert.match(historico[0].content, new RegExp(`mensagem ${i}`));
 });
 
 test('reply vazia só é aceita quando a conversa vai ser encerrada', async (t) => {
   const env = ambiente();
-  const respostas = [respostaGemini(''), respostaGemini('', { handoffRequested: true })];
-  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  const { chamadas } = simularRede(t, {
+    gemini: (body) => (/pessoa/.test(body.contents.at(-1).parts[0].text) ? respostaGemini('', { handoffRequested: true }) : respostaGemini('')),
+  });
   await enviarMensagem(env, 'wamid.1', 'oi');
   assert.match(chamadas.enviadas[0].texto, /não consegui responder/);
   await enviarMensagem(env, 'wamid.2', 'quero falar com uma pessoa');
@@ -364,6 +371,154 @@ test('reconhece prazos improváveis e aceita os plausíveis', async (t) => {
     t.mock.restoreAll();
     t.mock.method(Date, 'now', () => Date.UTC(2026, 10, 28, 12));
   }
+});
+
+// Bug 1: "não" recebia pedido de respeito.
+test('respostas curtas não são tratadas como ofensa', async (t) => {
+  const pedidoDeRespeito = 'Por favor, peço que mantenha o respeito para que eu possa continuar o atendimento. Qual é a aplicação do cilindro?';
+  const { chamadas, logs } = simularRede(t, { gemini: () => respostaGemini(pedidoDeRespeito) });
+  for (const [i, curta] of ['não', 'nao', 'sei lá', 'n sei', 'Não.', 'SEI LA!', 'porque'].entries()) {
+    await enviarMensagem(ambiente(), `wamid.${i}`, curta);
+    assert.equal(chamadas.enviadas.at(-1).texto, 'Qual é a aplicação do cilindro?', `"${curta}" não pode receber pedido de respeito`);
+  }
+  assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_pedido_de_respeito_removido'));
+  const instrucao = chamadas.gemini[0].systemInstruction.parts[0].text;
+  assert.match(instrucao, /Respostas curtas ou negativas, como "não", "nao", "n", "sei lá", "n sei", "não sei" ou "porque", não são ofensa/);
+
+  // Uma ofensa de verdade continua recebendo o pedido de respeito.
+  await enviarMensagem(ambiente(), 'wamid.ofensa', 'safado');
+  assert.equal(chamadas.enviadas.at(-1).texto, pedidoDeRespeito);
+});
+
+test('se o pedido de respeito for a resposta inteira, envia uma continuação neutra', async (t) => {
+  const { chamadas } = simularRede(t, { gemini: () => respostaGemini('Por favor, mantenha o respeito.') });
+  await enviarMensagem(ambiente(), 'wamid.1', 'nao');
+  assert.doesNotMatch(chamadas.enviadas[0].texto, /respeit/i);
+  assert.match(chamadas.enviadas[0].texto, /^Sem problemas/);
+});
+
+// Bug 2: "a medida dele e de 120 mil metros quadrados por cilindro" recebeu a mensagem de falha.
+const medida = 'a medida dele e de 120 mil metros quadrados por cilindro';
+const comMedida = () => respostaGemini('Qual é o problema do cilindro?', { triage: triagem({ medidas: '120 mil metros quadrados por cilindro' }) });
+
+test('falha momentânea do Gemini é repetida uma vez e o cliente recebe a resposta normal', async (t) => {
+  for (const falha of [() => Response.json({}, { status: 503 }), () => Response.json({}, { status: 429 }), () => respostaGemini('x'.repeat(701))]) {
+    const env = ambiente();
+    const { chamadas, logs } = simularRede(t, { gemini: (_, n) => (n === 1 ? falha() : comMedida()) });
+    await enviarMensagem(env, 'wamid.1', medida);
+    assert.equal(chamadas.gemini.length, 2);
+    assert.equal(chamadas.enviadas[0].texto, 'Qual é o problema do cilindro?');
+    assert.equal(JSON.parse(env.DB.linhas('conversas')[0].triagem).medidas, '120 mil metros quadrados por cilindro');
+    assert.ok(logs.warn.some(([evento]) => evento === 'whatsapp_gemini_nova_tentativa'));
+    t.mock.restoreAll();
+  }
+});
+
+test('se o Gemini falhar de vez, a medida informada segue para a próxima consulta', async (t) => {
+  const env = ambiente();
+  let fora = true;
+  const { chamadas } = simularRede(t, { gemini: () => (fora ? Response.json({}, { status: 503 }) : comMedida()) });
+  await enviarMensagem(env, 'wamid.1', medida);
+  assert.match(chamadas.enviadas[0].texto, /não consegui responder/);
+  fora = false;
+  await enviarMensagem(env, 'wamid.2', 'oi?');
+  const ultima = chamadas.gemini.at(-1).contents.at(-1);
+  assert.equal(ultima.role, 'user');
+  assert.equal(ultima.parts[0].text, `${medida}\noi?`);
+  assert.equal(chamadas.enviadas[1].texto, 'Qual é o problema do cilindro?');
+  const historico = JSON.parse(env.DB.linhas('conversas')[0].mensagens);
+  assert.deepEqual(historico.map((m) => m.role), ['user', 'assistant']);
+});
+
+test('aceita JSON do Gemini dentro de bloco de código e corta campos longos sem perder a resposta', async (t) => {
+  const env = ambiente();
+  const json = JSON.stringify({
+    reply: 'Qual é o problema do cilindro?', readyForReview: false, handoffRequested: false,
+    triage: triagem({ medidas: 'm'.repeat(300), quantidade: '9'.repeat(100) }),
+  });
+  const { chamadas } = simularRede(t, { gemini: () => Response.json({ candidates: [{ content: { parts: [{ text: '```json\n' + json + '\n```' }] } }] }) });
+  await enviarMensagem(env, 'wamid.1', medida);
+  assert.equal(chamadas.gemini.length, 1);
+  assert.equal(chamadas.enviadas[0].texto, 'Qual é o problema do cilindro?');
+  const salva = JSON.parse(env.DB.linhas('conversas')[0].triagem);
+  assert.equal(salva.medidas.length, 250);
+  assert.equal(salva.quantidade.length, 80);
+});
+
+// Bug 3: o resumo mostrava "nao_sei" em Aplicação, Medidas e Problema.
+test('nao_sei e valores vazios aparecem como "não informado" e não ficam nos campos livres', async (t) => {
+  const env = ambiente();
+  const { chamadas } = simularRede(t, {
+    gemini: (_, n) => (n === 1
+      ? respostaGemini('Qual é o prazo?', { triage: triagem({ servico: 'nao_sei', aplicacao: 'nao_sei', quantidade: '120 milhoes', medidas: 'não sei', problema: 'Sei lá' }) })
+      // O Gemini às vezes copia a resposta "nao" do cliente para o campo.
+      : respostaGemini('', { readyForReview: true, triage: triagem({ servico: 'nao_sei', aplicacao: 'nao', quantidade: '120 milhoes', medidas: 'nao_sei', problema: 'Não.', prazoDesejado: '15 dias' }) })),
+  });
+  await enviarMensagem(env, 'wamid.1', 'sei la');
+  const salva = JSON.parse(env.DB.linhas('conversas')[0].triagem);
+  assert.deepEqual(salva, { servico: 'nao_sei', aplicacao: '', quantidade: '120 milhoes', medidas: '', problema: '', prazoDesejado: '' });
+  assert.match(chamadas.gemini[0].systemInstruction.parts[0].text, /O valor nao_sei existe somente para o campo servico/);
+
+  await enviarMensagem(env, 'wamid.2', '15 dias');
+  assert.match(chamadas.gemini[1].systemInstruction.parts[0].text, /Estado atual validado: \{"servico":"nao_sei","aplicacao":"","quantidade":"120 milhoes","medidas":""/);
+  const final = chamadas.enviadas.at(-1).texto;
+  assert.doesNotMatch(final, /nao_sei|_/);
+  assert.ok(final.includes([
+    '• Serviço: não informado', '• Aplicação: não informado', '• Quantidade: 120 milhoes',
+    '• Medidas: não informado', '• Problema: não informado', '• Prazo desejado: 15 dias',
+  ].join('\n')), final);
+});
+
+test('variações de "não sei" ficam vazias: o Gemini é instruído e o código reforça com a lista', async (t) => {
+  const variacoes = [
+    'nem ideia', 'num sei', 'Não faço ideia', 'não faço a menor ideia', 'sem ideia', 'ideia nenhuma',
+    'não tenho essa informação', 'eu não sei', 'não sei dizer', 'não lembro', 'sei lá não', 'N sei.',
+  ];
+  const { chamadas } = simularRede(t, {
+    gemini: (body) => {
+      const valor = body.contents.at(-1).parts[0].text;
+      return respostaGemini('Qual é o prazo?', { triage: triagem({ aplicacao: valor, medidas: valor, problema: valor }) });
+    },
+  });
+  for (const [i, valor] of variacoes.entries()) {
+    const env = ambiente();
+    await enviarMensagem(env, `wamid.${i}`, valor);
+    const salva = JSON.parse(env.DB.linhas('conversas')[0].triagem);
+    assert.deepEqual([salva.aplicacao, salva.medidas, salva.problema], ['', '', ''], `"${valor}" deveria ficar vazio`);
+  }
+  const instrucao = chamadas.gemini[0].systemInstruction.parts[0].text;
+  assert.match(instrucao, /Sempre que o cliente disser, de qualquer forma, que não sabe, não lembra ou não tem a informação/);
+  assert.match(instrucao, /inclusive com erros de digitação como "na ofaco ideia"\), deixe o campo correspondente como string vazia/);
+
+  // Dados reais não podem ser apagados por engano.
+  const env = ambiente();
+  const reais = triagem({ aplicacao: 'Prensa', medidas: 'sei que a haste tem 50 mm', problema: 'não veda mais', prazoDesejado: 'não tenho pressa' });
+  simularRede(t, { gemini: () => respostaGemini('Qual é a quantidade?', { triage: reais }) });
+  await enviarMensagem(env, 'wamid.reais', 'detalhes');
+  const salva = JSON.parse(env.DB.linhas('conversas')[0].triagem);
+  assert.deepEqual([salva.aplicacao, salva.medidas, salva.problema, salva.prazoDesejado],
+    ['Prensa', 'sei que a haste tem 50 mm', 'não veda mais', 'não tenho pressa']);
+});
+
+test('variações de "não sei" também não recebem pedido de respeito', async (t) => {
+  const { chamadas } = simularRede(t, { gemini: () => respostaGemini('Mantenha o respeito, por favor. Qual é a medida?') });
+  for (const [i, valor] of ['nem ideia', 'num sei', 'não faço ideia'].entries()) {
+    await enviarMensagem(ambiente(), `wamid.${i}`, valor);
+    assert.equal(chamadas.enviadas.at(-1).texto, 'Qual é a medida?');
+  }
+});
+
+test('conversa gravada antes da correção, com nao_sei nos campos livres, é lida como não informada', async (t) => {
+  const env = ambiente();
+  const agora = Date.now();
+  await env.DB.prepare('insert into conversas (numero, mensagens, triagem, atualizada_em) values (?, ?, ?, ?)')
+    .bind(numero, JSON.stringify([{ role: 'user', content: 'oi' }, { role: 'assistant', content: 'Qual serviço?' }]),
+      JSON.stringify(triagem({ servico: 'nao_sei', aplicacao: 'nao_sei', medidas: 'nao_sei', problema: 'nao_sei' })), agora).run();
+  const { chamadas } = simularRede(t, { gemini: () => respostaGemini('', { handoffRequested: true, triage: triagem({ servico: 'nao_sei', aplicacao: 'nao_sei' }) }) });
+  await enviarMensagem(env, 'wamid.1', 'quero falar com alguém');
+  assert.match(chamadas.gemini[0].systemInstruction.parts[0].text, /"aplicacao":"","quantidade":"","medidas":"","problema":""/);
+  // Sem nenhum dado real, o pedido de atendente encerra sem resumo.
+  assert.equal(chamadas.enviadas[0].texto, 'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.');
 });
 
 test('conversa parada por mais de 24 horas recomeça sem o histórico anterior', async (t) => {
