@@ -18,7 +18,9 @@ services:
       N8N_HOST: localhost
       N8N_PORT: 5678
       N8N_PROTOCOL: http
-      N8N_WEBHOOK_URL: http://localhost:5678/
+      # WEBHOOK_URL é a variável lida pelo n8n. Para o WhatsApp, defina
+      # N8N_PUBLIC_URL em infra/n8n/.env com a URL HTTPS do túnel.
+      WEBHOOK_URL: ${N8N_PUBLIC_URL:-http://localhost:5678/}
 
       # Desativa telemetria e sugestões que não são necessárias ao TCC.
       N8N_DIAGNOSTICS_ENABLED: "false"

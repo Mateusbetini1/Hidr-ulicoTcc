@@ -25,7 +25,8 @@ pnpm run n8n:down   # remove o contêiner sem apagar os dados persistidos
 ```
 
 Os dados ficam em `D:\Docker\n8n-data`. A pasta não deve ser colocada no Git,
-pois pode conter credenciais usadas pelas automações.
+pois pode conter credenciais usadas pelas automações. Para usar outro caminho,
+copie `infra/n8n/.env.example` para `infra/n8n/.env` e altere `N8N_DATA_PATH`.
 
 ## Papel na arquitetura
 
@@ -55,7 +56,7 @@ A confirmação de entrega na caixa de entrada deve ser consultada no provedor.
 
 1. Em homologação, desative o fluxo anterior e aguarde suas execuções em curso.
 2. Aplique as migrações pendentes até a `202609010007`. A fila começa com solicitações inseridas após a migração. Revise o histórico e o Resend antes de enfileirar manualmente alguma solicitação anterior.
-3. Configure `WG_NOTIFICACAO_REMETENTE` e `WG_NOTIFICACAO_DESTINATARIO` no `.env.local` da aplicação. O Compose carrega os endereços pelo `env_file` do serviço. O `--env-file` dos scripts fornece apenas os valores usados para interpolar o Compose, como `N8N_DATA_PATH`. Recrie somente o contêiner de homologação para carregar a configuração.
+3. Configure `WG_NOTIFICACAO_REMETENTE` e `WG_NOTIFICACAO_DESTINATARIO` no `.env.local` da aplicação. O Compose carrega os endereços pelo `env_file` do serviço. Os valores usados para interpolar o Compose, como `N8N_DATA_PATH` e `N8N_PUBLIC_URL`, vêm do arquivo opcional `infra/n8n/.env`, lido automaticamente pelo Docker Compose (modelo em `infra/n8n/.env.example`). Recrie somente o contêiner de homologação para carregar a configuração.
 4. Importe o workflow canônico e associe a credencial do Resend ao nó de e-mail. Se a interface exigir um objeto JSON em vez do array canônico, extraia o primeiro elemento para a cópia local `nova-solicitacao-importar.json`, em UTF-8 sem BOM. Essa cópia é ignorada pelo Git.
 5. Com o fluxo inativo, cadastre uma solicitação fictícia e execute pelo gatilho manual. Confira o e-mail, o registro na fila e o status comercial. Execute de novo e confirme que não houve outro envio. Publique após a validação.
 

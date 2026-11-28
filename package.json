@@ -10,10 +10,10 @@
     "build": "vinext build",
     "start": "vinext start",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
-    "n8n:up": "docker compose --env-file infra/n8n/.env.example -f infra/n8n/compose.yaml up -d",
-    "n8n:logs": "docker compose --env-file infra/n8n/.env.example -f infra/n8n/compose.yaml logs -f n8n",
-    "n8n:stop": "docker compose --env-file infra/n8n/.env.example -f infra/n8n/compose.yaml stop n8n",
-    "n8n:down": "docker compose --env-file infra/n8n/.env.example -f infra/n8n/compose.yaml down"
+    "n8n:up": "docker compose -f infra/n8n/compose.yaml up -d",
+    "n8n:logs": "docker compose -f infra/n8n/compose.yaml logs -f n8n",
+    "n8n:stop": "docker compose -f infra/n8n/compose.yaml stop n8n",
+    "n8n:down": "docker compose -f infra/n8n/compose.yaml down"
   },
   "dependencies": {
     "next": "16.2.6",
