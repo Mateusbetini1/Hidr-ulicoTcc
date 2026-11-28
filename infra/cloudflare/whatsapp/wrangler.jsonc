@@ -15,8 +15,8 @@
     {
       "binding": "DB",
       "database_name": "wg-whatsapp-bot",
-      // Substitua pelo id exibido por "wrangler d1 create wg-whatsapp-bot".
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // Banco criado com "wrangler d1 create wg-whatsapp-bot" na conta do projeto.
+      "database_id": "c2b68040-1fbe-4fb2-97b3-54efdfc16e1c",
       "migrations_dir": "migrations"
     }
   ],
