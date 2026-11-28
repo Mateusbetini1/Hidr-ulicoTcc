@@ -32,16 +32,44 @@ const instrucoes = [
   'Não recomende aplicações nem equipamentos. A aplicação deve vir do cliente e a adequação depende de avaliação técnica.',
   'Marque handoffRequested como true somente quando o cliente pedir claramente para falar com uma pessoa, perguntar o preço, fizer uma reclamação ou relatar uma urgência crítica. Não pergunte se deseja encaminhamento.',
   'Ofensas, palavrões, provocações e brincadeiras não são pedido de atendimento nem reclamação. Nesses casos, peça respeito com educação, sem repetir a ofensa, continue a triagem com a próxima pergunta e mantenha handoffRequested e readyForReview como false.',
+  'Respostas curtas ou negativas, como "não", "nao", "n", "sei lá", "n sei", "não sei" ou "porque", não são ofensa nem provocação: entenda que o cliente não sabe ou não quer informar, nunca peça respeito por causa delas e siga para o próximo dado.',
   'Não peça telefone, e-mail ou outros dados pessoais; o número do WhatsApp já identifica o contato.',
   'Preserve no objeto triage as informações já coletadas, atualizando somente quando o cliente corrigir ou complementar.',
+  'Nos campos aplicacao, quantidade, medidas, problema e prazoDesejado, registre só o dado que o cliente informou, com as palavras dele. O valor nao_sei existe somente para o campo servico.',
+  'Sempre que o cliente disser, de qualquer forma, que não sabe, não lembra ou não tem a informação (por exemplo "não sei", "nem ideia", "num sei", "não faço ideia", "sei lá", "não tenho isso", inclusive com erros de digitação como "na ofaco ideia"), deixe o campo correspondente como string vazia. Nunca copie essa frase para o campo.',
   'Antes de perguntar, confira o objeto triage e a conversa: nunca pergunte de novo um dado já informado e pergunte somente o próximo dado que ainda falta.',
   'Registre o prazo desejado exatamente como o cliente informar, sem questionar nem pedir confirmação; a conferência de prazos improváveis é feita depois, pelo sistema.',
   'Marque readyForReview quando houver informação suficiente para a equipe compreender a necessidade. Quando marcar readyForReview ou handoffRequested, não faça perguntas na resposta.',
 ];
 
 const nomesDosServicos: Record<Servico, string> = {
-  fabricacao: 'Fabricação', manutencao: 'Manutenção', reforma: 'Reforma', nao_sei: 'A definir',
+  fabricacao: 'Fabricação', manutencao: 'Manutenção', reforma: 'Reforma', nao_sei: 'não informado',
 };
+
+// Minúsculas, sem acentos, sem pontuação e com espaços simples, para comparar respostas curtas.
+const normalizar = (valor: string) => valor.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .replace(/[^a-z0-9/_ ]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+// Reforço às instruções do Gemini: valores que significam "não informado" são gravados vazios.
+// O enum nao_sei pertence só ao campo servico.
+const semInformacao = new RegExp('^(' + [
+  'n', 'nao', 'nao nao', 'num', 'na', 'n/a', 'nada', 'nenhum', 'nenhuma', 'porque', 'pq',
+  'nao ?_? ?sei', 'desconhecid[oa]', 'nao informado', 'sem informacao',
+  // "não sei", "num sei", "nem sei", "não faço ideia", "não tenho essa informação"...
+  '(?:n|nao|num|nem|eu nao|eu num) (?:sei|sei nao|sei dizer|sei informar|lembro|faco ideia|faco a menor ideia|tenho ideia|tenho a menor ideia|tenho|tenho isso|tenho essa informacao)',
+  'sei la', 'sei nao', 'sei la nao', 'nem ideia', 'sem ideia', 'ideia nenhuma', 'faco ideia nao', 'nao faco ideia nao',
+].join('|') + ')$');
+const valorLivre = (valor: string) => (semInformacao.test(normalizar(valor)) ? '' : valor.trim());
+
+// Respostas curtas que não são ofensa. Se o Gemini pedir respeito por causa delas, o pedido é removido.
+const respostasCurtas = /^(n|nao|nao nao|nao sei|n sei|nem sei|sei la|sei nao|nada|nenhum|nenhuma|nao tenho|nao lembro|porque|pq|por que|sim|s|ss|ok|talvez)$/;
+
+function semPedidoDeRespeito(resposta: string, textoDoCliente: string) {
+  const curta = normalizar(textoDoCliente);
+  if (!(respostasCurtas.test(curta) || semInformacao.test(curta)) || !/respeit/i.test(resposta)) return null;
+  const restante = resposta.split(/(?<=[.!?])\s+/).filter((frase) => !/respeit/i.test(frase)).join(' ').trim();
+  return restante.length >= 2 ? restante : 'Sem problemas, a equipe confirma esse dado depois. O que mais você pode me contar sobre o cilindro?';
+}
 const rotulos: [(typeof camposTexto)[number], string][] = [
   ['aplicacao', 'Aplicação'], ['quantidade', 'Quantidade'], ['medidas', 'Medidas'], ['problema', 'Problema'],
 ];
@@ -215,7 +243,12 @@ function lerConversa(linha: LinhaConversa): Conversa {
     ));
     const triagemValida = isObject(triagem) && servicos.includes(triagem.servico as Servico) &&
       camposTexto.every((campo) => typeof triagem[campo] === 'string');
-    if (mensagensValidas && triagemValida) return { mensagens: mensagens as Mensagem[], triagem: triagem as Triagem };
+    if (mensagensValidas && triagemValida) {
+      const limpa = triagemVazia();
+      limpa.servico = triagem.servico as Servico;
+      for (const campo of camposTexto) limpa[campo] = valorLivre(triagem[campo] as string);
+      return { mensagens: mensagens as Mensagem[], triagem: limpa };
+    }
   } catch {
     // Estado ilegível recomeça a conversa.
   }
@@ -225,20 +258,20 @@ function lerConversa(linha: LinhaConversa): Conversa {
 // O resumo repete o que o cliente disse; sem "?" a mensagem de encerramento nunca parece uma pergunta.
 const limparValor = (valor: string) => valor.replace(/[?¿]/g, '').replace(/\s+/g, ' ').trim();
 
+// Todos os campos aparecem; vazio ou nao_sei vira "não informado".
 function resumo(triagem: Triagem) {
   const linhas = [`• Serviço: ${nomesDosServicos[triagem.servico]}`];
-  for (const [campo, rotulo] of rotulos) {
-    const valor = limparValor(triagem[campo]);
-    if (valor) linhas.push(`• ${rotulo}: ${valor}`);
+  for (const [campo, rotulo] of [...rotulos, ['prazoDesejado', 'Prazo desejado'] as const]) {
+    linhas.push(`• ${rotulo}: ${limparValor(valorLivre(triagem[campo])) || 'não informado'}`);
   }
-  linhas.push(`• Prazo desejado: ${limparValor(triagem.prazoDesejado) || 'não informado'}`);
   return linhas.join('\n');
 }
 
 // Texto fixo: o encerramento não depende da reply do Gemini e não faz perguntas.
 function mensagemDeEncerramento(triagem: Triagem, pediuAtendente: boolean) {
   if (pediuAtendente) {
-    const temDados = triagem.servico !== 'nao_sei' || camposTexto.some((campo) => limparValor(triagem[campo]));
+    const temDados = triagem.servico !== 'nao_sei' ||
+      camposTexto.some((campo) => limparValor(valorLivre(triagem[campo])));
     return [
       'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.',
       ...(temDados ? ['', 'Resumo do que você me contou:', resumo(triagem)] : []),
@@ -256,8 +289,8 @@ const mensagemDeConfirmacaoDoPrazo = (prazo: string) =>
 
 // Prazo improvável para fabricação ou reforma: mais de um ano, décadas ou um ano fora do atual e do próximo.
 function prazoImprovavel(prazo: string, agora: number) {
-  const p = prazo.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-  if (!p.trim()) return false;
+  const p = prazo.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+  if (!p) return false;
   // "anos" no plural cobre também números por extenso, como "trinta anos" ou "alguns anos".
   if (/\b(anos|decadas?|seculos?|milenios?)\b/.test(p)) return true;
   const limites: [RegExp, number][] = [
@@ -285,12 +318,34 @@ function aparar(mensagens: Mensagem[]) {
   return lista;
 }
 
+// Lê o JSON mesmo quando o Gemini o envolve em ```json ... ``` ou em texto solto.
+function lerJson(texto: string): unknown {
+  try {
+    return JSON.parse(texto);
+  } catch {
+    const inicio = texto.indexOf('{');
+    const fim = texto.lastIndexOf('}');
+    if (inicio === -1 || fim <= inicio) throw new Error('JSON inválido');
+    return JSON.parse(texto.slice(inicio, fim + 1));
+  }
+}
+
 async function consultarGemini(env: Env, mensagens: Mensagem[], triagem: Triagem): Promise<RespostaGemini> {
   const pedido = {
     systemInstruction: { parts: [{ text: [...instrucoes, 'Estado atual validado: ' + JSON.stringify(triagem)].join(' ') }] },
     contents: mensagens.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
     generationConfig: { temperature: 0.2, maxOutputTokens: 1024, responseMimeType: 'application/json', responseJsonSchema },
   };
+  // Falhas momentâneas (429, 5xx, resposta fora do formato) ganham uma segunda tentativa
+  // se a primeira foi rápida; um timeout não é repetido, para caber no prazo do waitUntil.
+  const inicio = Date.now();
+  const primeira = await chamarGemini(env, pedido);
+  if (primeira.ok || Date.now() - inicio > geminiTimeoutMs - 2_000) return primeira;
+  console.warn('whatsapp_gemini_nova_tentativa', { motivo: primeira.erro });
+  return chamarGemini(env, pedido);
+}
+
+async function chamarGemini(env: Env, pedido: unknown): Promise<RespostaGemini> {
   let corpo: unknown;
   try {
     const resposta = await fetch(
@@ -317,7 +372,7 @@ async function consultarGemini(env: Env, mensagens: Mensagem[], triagem: Triagem
     const texto = partes
       .map((p) => (isObject(p) && p.thought !== true && typeof p.text === 'string' ? p.text : ''))
       .join('').trim();
-    const resultado: unknown = JSON.parse(texto);
+    const resultado = lerJson(texto);
     if (!isObject(resultado)) throw new Error('Resposta inválida');
     if (typeof resultado.readyForReview !== 'boolean' || typeof resultado.handoffRequested !== 'boolean') {
       throw new Error('Sinalização inválida');
@@ -335,8 +390,8 @@ async function consultarGemini(env: Env, mensagens: Mensagem[], triagem: Triagem
     for (const campo of camposTexto) {
       const valor = t[campo];
       if (typeof valor !== 'string') throw new Error('Campo inválido');
-      if (valor.length > (campo === 'quantidade' ? 80 : 250)) throw new Error('Campo muito longo');
-      nova[campo] = valor.trim();
+      // Campo longo é cortado no limite em vez de descartar a resposta e o dado informado.
+      nova[campo] = valorLivre(valor).slice(0, campo === 'quantidade' ? 80 : 250).trim();
     }
     return {
       ok: true,
@@ -436,10 +491,20 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
     return 'ok';
   }
 
-  const mensagens = aparar([...anterior.mensagens, { role: 'user', content: recebida.texto }]);
+  // Se a mensagem anterior do cliente ficou sem resposta (falha do Gemini), as duas seguem juntas.
+  const ultima = anterior.mensagens.at(-1);
+  const mensagens = aparar(ultima?.role === 'user'
+    ? [...anterior.mensagens.slice(0, -1), { role: 'user', content: `${ultima.content}\n${recebida.texto}`.slice(-2000) }]
+    : [...anterior.mensagens, { role: 'user', content: recebida.texto }]);
   const gemini = await consultarGemini(env, mensagens, anterior.triagem);
   if (!gemini.ok) {
     console.warn('whatsapp_gemini_falhou', { motivo: gemini.erro, contato: mascarar(recebida.de) });
+    // Guarda o que o cliente escreveu para a próxima consulta não perder o dado informado.
+    const guardado = await salvar(
+      env.DB, recebida.de, linha ? linha.versao : null, { mensagens, triagem: anterior.triagem },
+      { readyForReview: false, handoffRequested: false }, null, ativa?.prazo_em_confirmacao ?? null, agora,
+    );
+    if (!guardado) return 'conflito';
     await enviar(env, recebida.de, textos.falha);
     return 'ok';
   }
@@ -447,7 +512,9 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   // No encerramento, a mensagem enviada é sempre o texto fixo com o resumo.
   // Um prazo improvável é confirmado no máximo uma vez por conversa, para não entrar em loop
   // se o Gemini reescrever o prazo confirmado. Depois disso, a equipe revisa o prazo no resumo.
-  let enviada = gemini.resposta;
+  const corrigida = semPedidoDeRespeito(gemini.resposta, recebida.texto);
+  if (corrigida !== null) console.info('whatsapp_pedido_de_respeito_removido', { contato: mascarar(recebida.de) });
+  let enviada = corrigida ?? gemini.resposta;
   let encerradaEm: number | null = null;
   let confirmandoPrazo = false;
   let prazoEmConfirmacao = ativa?.prazo_em_confirmacao ?? null;

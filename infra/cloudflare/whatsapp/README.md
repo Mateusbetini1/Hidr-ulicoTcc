@@ -17,7 +17,16 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   Áudio, imagem e outros tipos recebem o aviso de que só texto é lido. `reiniciar` apaga a conversa.
 - Ofensas e provocações não contam como pedido de atendente: o bot pede respeito e continua a
   triagem. `handoffRequested` vale só para pedido claro de falar com uma pessoa, preço, reclamação
-  ou urgência crítica.
+  ou urgência crítica. Respostas curtas ("não", "sei lá", "n sei", "porque") nunca recebem pedido
+  de respeito; se o Gemini errar nisso, o Worker remove essa frase antes de enviar.
+- Se o Gemini falhar (429, 5xx ou resposta fora do formato), o Worker tenta mais uma vez quando a
+  primeira chamada foi rápida. Se falhar de novo, o cliente recebe a mensagem de indisponibilidade,
+  mas o que ele escreveu fica no histórico e segue junto com a próxima mensagem. Campos longos
+  demais são cortados no limite, sem descartar a resposta.
+- Quando o cliente diz, de qualquer forma, que não sabe ou não tem a informação ("nem ideia",
+  "num sei", "não faço ideia", inclusive com erros de digitação), o Gemini é instruído a deixar o
+  campo vazio. O Worker reforça com uma lista das variações comuns e também grava como vazios
+  "nao_sei", "não" e "sei lá". O resumo mostra todos os campos, com "não informado" quando não há dado.
 - Quando o Gemini marca `readyForReview` ou `handoffRequested`, o bot **não usa a reply do Gemini**.
   Ele envia um texto fixo de encerramento, sem perguntas, com o resumo da triagem e o prazo
   desejado ("não informado" quando faltar). No pedido de atendente sem nenhum dado coletado,
