@@ -30,10 +30,20 @@ const instrucoes = [
   'Se o cliente não souber um dado técnico, aceite a ausência e informe que a equipe confirmará. Não pressione para operar ou desmontar equipamento.',
   'Nunca informe preço, compatibilidade, diagnóstico, dimensionamento, garantia, disponibilidade ou prazo de entrega. Não confirme agendamento.',
   'Não recomende aplicações nem equipamentos. A aplicação deve vir do cliente e a adequação depende de avaliação técnica.',
-  'Se pedirem preço, reclamação, urgência crítica ou atendimento humano, marque handoffRequested como true e informe que a equipe comercial continuará o atendimento por este WhatsApp. Não pergunte se deseja encaminhamento.',
+  'Marque handoffRequested como true somente quando o cliente pedir claramente para falar com uma pessoa, perguntar o preço, fizer uma reclamação ou relatar uma urgência crítica. Não pergunte se deseja encaminhamento.',
+  'Ofensas, palavrões, provocações e brincadeiras não são pedido de atendimento nem reclamação. Nesses casos, peça respeito com educação, sem repetir a ofensa, continue a triagem com a próxima pergunta e mantenha handoffRequested e readyForReview como false.',
   'Não peça telefone, e-mail ou outros dados pessoais; o número do WhatsApp já identifica o contato.',
   'Preserve no objeto triage as informações já coletadas, atualizando somente quando o cliente corrigir ou complementar.',
-  'Marque readyForReview quando houver informação suficiente para a equipe compreender a necessidade, ou quando houver pedido de atendimento humano. Nesse caso, resuma o que foi entendido e informe que a equipe dará retorno.',
+  'Antes de perguntar, confira o objeto triage e a conversa: nunca pergunte de novo um dado já informado e pergunte somente o próximo dado que ainda falta.',
+  'Registre o prazo desejado exatamente como o cliente informar, sem questionar nem pedir confirmação; a conferência de prazos improváveis é feita depois, pelo sistema.',
+  'Marque readyForReview quando houver informação suficiente para a equipe compreender a necessidade. Quando marcar readyForReview ou handoffRequested, não faça perguntas na resposta.',
+];
+
+const nomesDosServicos: Record<Servico, string> = {
+  fabricacao: 'Fabricação', manutencao: 'Manutenção', reforma: 'Reforma', nao_sei: 'A definir',
+};
+const rotulos: [(typeof camposTexto)[number], string][] = [
+  ['aplicacao', 'Aplicação'], ['quantidade', 'Quantidade'], ['medidas', 'Medidas'], ['problema', 'Problema'],
 ];
 
 const responseJsonSchema = {
@@ -91,6 +101,7 @@ type LinhaConversa = {
   encerrada_em: number | null;
   atualizada_em: number;
   versao: number;
+  prazo_em_confirmacao: string | null;
 };
 type RespostaGemini =
   | { ok: true; resposta: string; triagem: Triagem; readyForReview: boolean; handoffRequested: boolean }
@@ -211,6 +222,62 @@ function lerConversa(linha: LinhaConversa): Conversa {
   return { mensagens: [], triagem: triagemVazia() };
 }
 
+// O resumo repete o que o cliente disse; sem "?" a mensagem de encerramento nunca parece uma pergunta.
+const limparValor = (valor: string) => valor.replace(/[?¿]/g, '').replace(/\s+/g, ' ').trim();
+
+function resumo(triagem: Triagem) {
+  const linhas = [`• Serviço: ${nomesDosServicos[triagem.servico]}`];
+  for (const [campo, rotulo] of rotulos) {
+    const valor = limparValor(triagem[campo]);
+    if (valor) linhas.push(`• ${rotulo}: ${valor}`);
+  }
+  linhas.push(`• Prazo desejado: ${limparValor(triagem.prazoDesejado) || 'não informado'}`);
+  return linhas.join('\n');
+}
+
+// Texto fixo: o encerramento não depende da reply do Gemini e não faz perguntas.
+function mensagemDeEncerramento(triagem: Triagem, pediuAtendente: boolean) {
+  if (pediuAtendente) {
+    const temDados = triagem.servico !== 'nao_sei' || camposTexto.some((campo) => limparValor(triagem[campo]));
+    return [
+      'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.',
+      ...(temDados ? ['', 'Resumo do que você me contou:', resumo(triagem)] : []),
+    ].join('\n');
+  }
+  return [
+    'Obrigado! Já tenho as informações para a equipe comercial da WG Hidráulica avaliar o seu pedido.',
+    '', 'Resumo:', resumo(triagem), '',
+    'A equipe vai dar retorno por este WhatsApp.',
+  ].join('\n');
+}
+
+const mensagemDeConfirmacaoDoPrazo = (prazo: string) =>
+  `Antes de encaminhar, só confirmando o prazo desejado: "${limparValor(prazo)}". Está correto? Se não estiver, me diga o prazo certo.`;
+
+// Prazo improvável para fabricação ou reforma: mais de um ano, décadas ou um ano fora do atual e do próximo.
+function prazoImprovavel(prazo: string, agora: number) {
+  const p = prazo.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  if (!p.trim()) return false;
+  // "anos" no plural cobre também números por extenso, como "trinta anos" ou "alguns anos".
+  if (/\b(anos|decadas?|seculos?|milenios?)\b/.test(p)) return true;
+  const limites: [RegExp, number][] = [
+    [/(\d+(?:[.,]\d+)?)\s*anos?\b/, 1],
+    [/(\d+(?:[.,]\d+)?)\s*(?:meses|mes)\b/, 12],
+    [/(\d+(?:[.,]\d+)?)\s*semanas?\b/, 52],
+    [/(\d+(?:[.,]\d+)?)\s*dias?\b/, 365],
+  ];
+  for (const [padrao, maximo] of limites) {
+    const encontrado = padrao.exec(p);
+    if (encontrado && Number(encontrado[1].replace(',', '.')) > maximo) return true;
+  }
+  const anoAtual = new Date(agora).getUTCFullYear();
+  for (const encontrado of p.matchAll(/\b(1\d{3}|2\d{3})\b/g)) {
+    const ano = Number(encontrado[1]);
+    if (ano < anoAtual || ano > anoAtual + 1) return true;
+  }
+  return false;
+}
+
 function aparar(mensagens: Mensagem[]) {
   const lista = [...mensagens];
   const tamanho = () => lista.reduce((soma, m) => soma + m.content.length, 0);
@@ -252,11 +319,14 @@ async function consultarGemini(env: Env, mensagens: Mensagem[], triagem: Triagem
       .join('').trim();
     const resultado: unknown = JSON.parse(texto);
     if (!isObject(resultado)) throw new Error('Resposta inválida');
-    if (typeof resultado.reply !== 'string' || resultado.reply.trim().length < 2 || resultado.reply.length > 700) {
-      throw new Error('Mensagem inválida');
-    }
     if (typeof resultado.readyForReview !== 'boolean' || typeof resultado.handoffRequested !== 'boolean') {
       throw new Error('Sinalização inválida');
+    }
+    // No encerramento, a reply é substituída pelo texto fixo; o Gemini costuma devolvê-la vazia.
+    const encerra = resultado.readyForReview || resultado.handoffRequested;
+    if (typeof resultado.reply !== 'string' || resultado.reply.length > 700 ||
+        (!encerra && resultado.reply.trim().length < 2)) {
+      throw new Error('Mensagem inválida');
     }
     const t = resultado.triage;
     if (!isObject(t) || !servicos.includes(t.servico as Servico)) throw new Error('Triagem inválida');
@@ -317,21 +387,22 @@ async function registrarMensagem(db: D1Database, id: string) {
 
 async function salvar(
   db: D1Database, numero: string, versao: number | null, conversa: Conversa,
-  sinais: { readyForReview: boolean; handoffRequested: boolean }, encerradaEm: number | null, agora: number,
+  sinais: { readyForReview: boolean; handoffRequested: boolean }, encerradaEm: number | null,
+  prazoEmConfirmacao: string | null, agora: number,
 ) {
   const valores = [
     JSON.stringify(conversa.mensagens), JSON.stringify(conversa.triagem),
-    sinais.readyForReview ? 1 : 0, sinais.handoffRequested ? 1 : 0, encerradaEm, agora,
+    sinais.readyForReview ? 1 : 0, sinais.handoffRequested ? 1 : 0, encerradaEm, prazoEmConfirmacao, agora,
   ];
   // Só grava se ninguém alterou a conversa desde a leitura.
   const resultado = versao === null
     ? await db.prepare(
-      'insert into conversas (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em, atualizada_em, versao) ' +
-      'values (?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
+      'insert into conversas (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em, ' +
+      'prazo_em_confirmacao, atualizada_em, versao) values (?, ?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
     ).bind(numero, ...valores).run()
     : await db.prepare(
       'update conversas set mensagens = ?, triagem = ?, pronta_para_revisao = ?, pediu_atendente = ?, ' +
-      'encerrada_em = ?, atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?',
+      'encerrada_em = ?, prazo_em_confirmacao = ?, atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?',
     ).bind(...valores, numero, versao).run();
   return resultado.meta.changes === 1;
 }
@@ -339,7 +410,7 @@ async function salvar(
 async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito'> {
   const agora = Date.now();
   const linha = await env.DB
-    .prepare('select mensagens, triagem, encerrada_em, atualizada_em, versao from conversas where numero = ?')
+    .prepare('select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao from conversas where numero = ?')
     .bind(recebida.de)
     .first<LinhaConversa>();
 
@@ -373,19 +444,43 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
     return 'ok';
   }
 
-  const encerrar = gemini.readyForReview || gemini.handoffRequested;
+  // No encerramento, a mensagem enviada é sempre o texto fixo com o resumo.
+  // Um prazo improvável é confirmado no máximo uma vez por conversa, para não entrar em loop
+  // se o Gemini reescrever o prazo confirmado. Depois disso, a equipe revisa o prazo no resumo.
+  let enviada = gemini.resposta;
+  let encerradaEm: number | null = null;
+  let confirmandoPrazo = false;
+  let prazoEmConfirmacao = ativa?.prazo_em_confirmacao ?? null;
+  const prazo = gemini.triagem.prazoDesejado;
+  if (gemini.handoffRequested) {
+    enviada = mensagemDeEncerramento(gemini.triagem, true);
+    encerradaEm = agora;
+  } else if (gemini.readyForReview) {
+    if (prazoImprovavel(prazo, agora) && prazoEmConfirmacao === null) {
+      enviada = mensagemDeConfirmacaoDoPrazo(prazo);
+      prazoEmConfirmacao = prazo;
+      confirmandoPrazo = true;
+    } else {
+      enviada = mensagemDeEncerramento(gemini.triagem, false);
+      encerradaEm = agora;
+    }
+  }
+
   const salvo = await salvar(
     env.DB, recebida.de, linha ? linha.versao : null,
-    { mensagens: [...mensagens, { role: 'assistant', content: gemini.resposta }], triagem: gemini.triagem },
-    gemini, encerrar ? agora : null, agora,
+    { mensagens: [...mensagens, { role: 'assistant', content: enviada }], triagem: gemini.triagem },
+    { readyForReview: encerradaEm !== null && gemini.readyForReview, handoffRequested: gemini.handoffRequested },
+    encerradaEm, prazoEmConfirmacao, agora,
   );
   if (!salvo) return 'conflito';
-  if (encerrar) {
+  if (encerradaEm !== null) {
     console.info('whatsapp_triagem_encerrada', {
       contato: mascarar(recebida.de), prontaParaRevisao: gemini.readyForReview, pediuAtendente: gemini.handoffRequested,
     });
+  } else if (confirmandoPrazo) {
+    console.info('whatsapp_prazo_em_confirmacao', { contato: mascarar(recebida.de) });
   }
-  await enviar(env, recebida.de, gemini.resposta);
+  await enviar(env, recebida.de, enviada);
   return 'ok';
 }
 

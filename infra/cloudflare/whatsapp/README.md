@@ -15,10 +15,20 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
 - A conversa usa as mesmas instruções, o mesmo esquema de resposta e as mesmas validações do
   workflow do n8n. Respostas inválidas do Gemini viram a mensagem padrão de indisponibilidade.
   Áudio, imagem e outros tipos recebem o aviso de que só texto é lido. `reiniciar` apaga a conversa.
-- Quando o Gemini marca `readyForReview` ou `handoffRequested`, o bot envia essa resposta de
-  encerramento uma vez e deixa de responder o contato por 24 horas, inclusive a `reiniciar`.
-  A equipe continua o atendimento pelo WhatsApp. Depois desse prazo, uma nova mensagem começa
-  outra conversa.
+- Ofensas e provocações não contam como pedido de atendente: o bot pede respeito e continua a
+  triagem. `handoffRequested` vale só para pedido claro de falar com uma pessoa, preço, reclamação
+  ou urgência crítica.
+- Quando o Gemini marca `readyForReview` ou `handoffRequested`, o bot **não usa a reply do Gemini**.
+  Ele envia um texto fixo de encerramento, sem perguntas, com o resumo da triagem e o prazo
+  desejado ("não informado" quando faltar). No pedido de atendente sem nenhum dado coletado,
+  o resumo é omitido. Depois disso, o bot deixa de responder o contato por 24 horas, inclusive a
+  `reiniciar`, e a equipe continua o atendimento pelo WhatsApp. Passado esse prazo, uma nova
+  mensagem começa outra conversa.
+- Antes de encerrar uma triagem pronta, um prazo improvável é confirmado com o cliente **uma vez
+  por conversa**: "anos" no plural, décadas, mais de 12 meses, 52 semanas ou 365 dias, ou um ano
+  diferente do atual e do próximo. O Gemini apenas registra o prazo; a conferência é do Worker,
+  para o cliente não confirmar duas vezes. Se depois disso o prazo continuar improvável, a triagem
+  encerra com ele no resumo e a equipe revisa. Pedidos de atendente encerram sem essa confirmação.
 - Conversas sem mensagens por mais de 24 horas recomeçam do zero.
 - Avisos `status: "failed"` geram o log `whatsapp_entrega_falhou` com o código e o título do
   erro da Meta, por exemplo `130497`. Recusas da Graph API geram `whatsapp_envio_recusado`.

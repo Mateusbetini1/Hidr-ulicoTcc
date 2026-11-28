@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import ts from 'typescript';
 
 const pasta = new URL('../infra/cloudflare/whatsapp/', import.meta.url);
 const source = await readFile(new URL('worker.ts', pasta), 'utf8');
-const migracao = await readFile(new URL('migrations/0001_conversas.sql', pasta), 'utf8');
+const arquivosDeMigracao = (await readdir(new URL('migrations/', pasta))).filter((f) => f.endsWith('.sql')).sort();
+const migracoes = await Promise.all(arquivosDeMigracao.map((f) => readFile(new URL(`migrations/${f}`, pasta), 'utf8')));
 const wrangler = await readFile(new URL('wrangler.jsonc', pasta), 'utf8');
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
@@ -24,10 +25,10 @@ const segredos = {
   GEMINI_API_KEY: 'gemini-key-ficticia',
 };
 
-// D1 simulado com o SQLite do Node, executando a migração real.
+// D1 simulado com o SQLite do Node, executando as migrações reais em ordem.
 function d1() {
   const db = new DatabaseSync(':memory:');
-  db.exec(migracao);
+  for (const sql of migracoes) db.exec(sql);
   const statement = (sql, args = []) => ({
     bind: (...valores) => statement(sql, valores),
     first: async () => db.prepare(sql).get(...args) ?? null,
@@ -208,6 +209,17 @@ test('resposta inválida ou indisponível do Gemini envia a mensagem padrão sem
   assert.equal(logs.warn.length, falhas.length);
 });
 
+test('reply vazia só é aceita quando a conversa vai ser encerrada', async (t) => {
+  const env = ambiente();
+  const respostas = [respostaGemini(''), respostaGemini('', { handoffRequested: true })];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'oi');
+  assert.match(chamadas.enviadas[0].texto, /não consegui responder/);
+  await enviarMensagem(env, 'wamid.2', 'quero falar com uma pessoa');
+  assert.match(chamadas.enviadas[1].texto, /^Certo! Vou encaminhar sua conversa/);
+  assert.notEqual(env.DB.linhas('conversas')[0].encerrada_em, null);
+});
+
 test('ignora partes de raciocínio do Gemini ao ler a resposta', async (t) => {
   const env = ambiente();
   const json = JSON.stringify({ reply: 'Qual o equipamento?', triage: triagem(), readyForReview: false, handoffRequested: false });
@@ -222,10 +234,13 @@ for (const [sinal, extra] of [['readyForReview', { readyForReview: true }], ['ha
     let agora = Date.UTC(2026, 10, 28, 12);
     t.mock.method(Date, 'now', () => agora);
     const { chamadas, logs } = simularRede(t, {
-      gemini: (_, n) => (n === 1 ? respostaGemini('Obrigado! A equipe vai continuar o atendimento por aqui.', extra) : respostaGemini('Olá de novo! Qual serviço você precisa?')),
+      // A reply do Gemini no encerramento é uma pergunta: ela não pode ser enviada.
+      gemini: (_, n) => (n === 1 ? respostaGemini('Pode me dizer qual é o prazo?', extra) : respostaGemini('Olá de novo! Qual serviço você precisa?')),
     });
     await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
     assert.equal(chamadas.enviadas.length, 1);
+    assert.doesNotMatch(chamadas.enviadas[0].texto, /\?/);
+    assert.match(chamadas.enviadas[0].texto, /equipe comercial da WG Hidráulica/);
     assert.equal(env.DB.linhas('conversas')[0].encerrada_em, agora);
     assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_triagem_encerrada'));
 
@@ -242,6 +257,114 @@ for (const [sinal, extra] of [['readyForReview', { readyForReview: true }], ['ha
     assert.equal(env.DB.linhas('conversas')[0].encerrada_em, null);
   });
 }
+
+test('instruções tratam ofensa como pedido de respeito, não como pedido de atendente', async (t) => {
+  const env = ambiente();
+  const { chamadas } = simularRede(t, { gemini: () => respostaGemini('Vamos manter o respeito, por favor. Qual serviço você precisa?') });
+  await enviarMensagem(env, 'wamid.1', 'safado');
+  const instrucao = chamadas.gemini[0].systemInstruction.parts[0].text;
+  assert.match(instrucao, /Ofensas, palavrões, provocações e brincadeiras não são pedido de atendimento nem reclamação/);
+  assert.match(instrucao, /peça respeito com educação/);
+  assert.match(instrucao, /handoffRequested como true somente quando o cliente pedir claramente para falar com uma pessoa, perguntar o preço, fizer uma reclamação ou relatar uma urgência crítica/);
+  assert.match(instrucao, /não faça perguntas na resposta/);
+  assert.match(instrucao, /nunca pergunte de novo um dado já informado/);
+  // A confirmação de prazo é só do código; se o Gemini também perguntasse, o cliente confirmaria duas vezes.
+  assert.match(instrucao, /Registre o prazo desejado exatamente como o cliente informar, sem questionar nem pedir confirmação/);
+  assert.doesNotMatch(instrucao, /confirme o prazo/);
+  // Sem sinal de encerramento, a conversa continua com a reply do Gemini.
+  assert.equal(chamadas.enviadas[0].texto, 'Vamos manter o respeito, por favor. Qual serviço você precisa?');
+  assert.equal(env.DB.linhas('conversas')[0].encerrada_em, null);
+});
+
+test('triagem pronta encerra com texto fixo, resumo e prazo, sem perguntas', async (t) => {
+  const env = ambiente();
+  const completa = triagem({
+    aplicacao: 'Prensa hidráulica', quantidade: '2', medidas: 'Haste 50 mm?', problema: 'Vazamento na vedação', prazoDesejado: '15 dias',
+  });
+  const { chamadas } = simularRede(t, { gemini: () => respostaGemini('Perfeito! Algo mais?', { readyForReview: true, triage: completa }) });
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  const [enviada] = chamadas.enviadas;
+  assert.equal(enviada.texto, [
+    'Obrigado! Já tenho as informações para a equipe comercial da WG Hidráulica avaliar o seu pedido.',
+    '', 'Resumo:',
+    '• Serviço: Reforma', '• Aplicação: Prensa hidráulica', '• Quantidade: 2', '• Medidas: Haste 50 mm',
+    '• Problema: Vazamento na vedação', '• Prazo desejado: 15 dias',
+    '', 'A equipe vai dar retorno por este WhatsApp.',
+  ].join('\n'));
+  assert.doesNotMatch(enviada.texto, /\?/);
+  const [conversa] = env.DB.linhas('conversas');
+  assert.equal(conversa.pronta_para_revisao, 1);
+  assert.notEqual(conversa.encerrada_em, null);
+  assert.equal(JSON.parse(conversa.mensagens).at(-1).content, enviada.texto, 'o histórico guarda o que o cliente recebeu');
+});
+
+test('pedido de atendente encerra com o resumo quando há dados e sem resumo quando não há', async (t) => {
+  const comDados = ambiente();
+  const semDados = ambiente();
+  const { chamadas } = simularRede(t, {
+    gemini: (body) => (body.contents.at(-1).parts[0].text === 'Quanto custa a reforma?'
+      ? respostaGemini('Qual a medida?', { handoffRequested: true, triage: triagem({ aplicacao: 'Escavadeira', prazoDesejado: '30 anos' }) })
+      : respostaGemini('Já te passo, qual o nome?', { handoffRequested: true, triage: triagem({ servico: 'nao_sei' }) })),
+  });
+  await enviarMensagem(comDados, 'wamid.1', 'Quanto custa a reforma?');
+  await enviarMensagem(semDados, 'wamid.2', 'Quero falar com uma pessoa');
+  const [primeira, segunda] = chamadas.enviadas.map((e) => e.texto);
+  assert.match(primeira, /^Certo! Vou encaminhar sua conversa para a equipe comercial/);
+  assert.match(primeira, /• Aplicação: Escavadeira/);
+  assert.match(primeira, /• Prazo desejado: 30 anos/, 'pedido de atendente encerra mesmo com prazo improvável');
+  assert.equal(segunda, 'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.');
+  for (const texto of [primeira, segunda]) assert.doesNotMatch(texto, /\?/);
+  assert.equal(comDados.DB.linhas('conversas')[0].pediu_atendente, 1);
+});
+
+test('prazo improvável é confirmado uma vez antes de encerrar a triagem', async (t) => {
+  const env = ambiente();
+  const comPrazo = (prazoDesejado) => respostaGemini('Tudo certo!', { readyForReview: true, triage: triagem({ aplicacao: 'Trator', prazoDesejado }) });
+  const respostas = [comPrazo('30 anos'), comPrazo('30 anos, confirmado pelo cliente')];
+  const { chamadas, logs } = simularRede(t, { gemini: () => respostas.shift() });
+
+  await enviarMensagem(env, 'wamid.1', 'Preciso em 30 anos');
+  assert.equal(chamadas.enviadas[0].texto, 'Antes de encaminhar, só confirmando o prazo desejado: "30 anos". Está correto? Se não estiver, me diga o prazo certo.');
+  let [conversa] = env.DB.linhas('conversas');
+  assert.equal(conversa.encerrada_em, null);
+  assert.equal(conversa.pronta_para_revisao, 0);
+  assert.equal(conversa.prazo_em_confirmacao, '30 anos');
+  assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_prazo_em_confirmacao'));
+
+  // Mesmo que o Gemini reescreva o prazo, a confirmação não se repete.
+  await enviarMensagem(env, 'wamid.2', 'Sim, é isso mesmo');
+  assert.match(chamadas.enviadas[1].texto, /• Prazo desejado: 30 anos, confirmado pelo cliente/);
+  assert.doesNotMatch(chamadas.enviadas[1].texto, /\?/);
+  [conversa] = env.DB.linhas('conversas');
+  assert.notEqual(conversa.encerrada_em, null);
+  assert.equal(conversa.pronta_para_revisao, 1);
+});
+
+test('prazo corrigido após a confirmação encerra com o prazo novo', async (t) => {
+  const env = ambiente();
+  const comPrazo = (prazoDesejado) => respostaGemini('Tudo certo!', { readyForReview: true, triage: triagem({ prazoDesejado }) });
+  const respostas = [comPrazo('2 décadas'), comPrazo('20 dias')];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'Daqui a 2 décadas');
+  await enviarMensagem(env, 'wamid.2', 'Na verdade, 20 dias');
+  assert.match(chamadas.enviadas[0].texto, /só confirmando o prazo desejado: "2 décadas"/);
+  assert.match(chamadas.enviadas[1].texto, /• Prazo desejado: 20 dias/);
+});
+
+test('reconhece prazos improváveis e aceita os plausíveis', async (t) => {
+  t.mock.method(Date, 'now', () => Date.UTC(2026, 10, 28, 12));
+  const improvaveis = ['30 anos', '2 anos', 'trinta anos', 'daqui a alguns anos', '1,5 ano', '1 década', '18 meses', '60 semanas', '500 dias', 'em 2019', 'até 2035'];
+  const plausiveis = ['15 dias', '3 meses', '1 ano', 'um ano', '12 meses', 'até dezembro de 2026', 'março de 2027', 'urgente', ''];
+  for (const prazoDesejado of [...improvaveis, ...plausiveis]) {
+    const env = ambiente();
+    const { chamadas } = simularRede(t, { gemini: () => respostaGemini('ok!', { readyForReview: true, triage: triagem({ prazoDesejado }) }) });
+    await enviarMensagem(env, 'wamid.1', 'pronto');
+    const pediuConfirmacao = /só confirmando o prazo/.test(chamadas.enviadas.at(-1).texto);
+    assert.equal(pediuConfirmacao, improvaveis.includes(prazoDesejado), `prazo "${prazoDesejado}"`);
+    t.mock.restoreAll();
+    t.mock.method(Date, 'now', () => Date.UTC(2026, 10, 28, 12));
+  }
+});
 
 test('conversa parada por mais de 24 horas recomeça sem o histórico anterior', async (t) => {
   const env = ambiente();
