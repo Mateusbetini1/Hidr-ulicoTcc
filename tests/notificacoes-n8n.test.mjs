@@ -28,6 +28,9 @@ test('workflow envia o payload persistido com a chave de idempotência e uma res
   assert.equal(send.onError, 'continueRegularOutput');
   assert.equal(options.response.response.fullResponse, true);
   assert.equal(options.response.response.neverError, true);
+  // Com corpo raw, o formato "json" faz o n8n devolver um stream sem ler o corpo;
+  // a detecção automática converte a resposta JSON e preserva o id do Resend.
+  assert.equal(options.response.response.responseFormat, undefined);
 });
 
 test('workflow classifica aceite, rejeição, limite e resultado incerto', () => {

@@ -25,7 +25,8 @@ pnpm run n8n:down   # remove o contêiner sem apagar os dados persistidos
 ```
 
 Os dados ficam em `D:\Docker\n8n-data`. A pasta não deve ser colocada no Git,
-pois pode conter credenciais usadas pelas automações.
+pois pode conter credenciais usadas pelas automações. Para usar outro caminho,
+copie `infra/n8n/.env.example` para `infra/n8n/.env` e altere `N8N_DATA_PATH`.
 
 ## Papel na arquitetura
 
@@ -55,7 +56,7 @@ A confirmação de entrega na caixa de entrada deve ser consultada no provedor.
 
 1. Em homologação, desative o fluxo anterior e aguarde suas execuções em curso.
 2. Aplique as migrações pendentes até a `202609010007`. A fila começa com solicitações inseridas após a migração. Revise o histórico e o Resend antes de enfileirar manualmente alguma solicitação anterior.
-3. Configure `WG_NOTIFICACAO_REMETENTE` e `WG_NOTIFICACAO_DESTINATARIO` no `.env.local` da aplicação. O Compose carrega os endereços pelo `env_file` do serviço. O `--env-file` dos scripts fornece apenas os valores usados para interpolar o Compose, como `N8N_DATA_PATH`. Recrie somente o contêiner de homologação para carregar a configuração.
+3. Configure `WG_NOTIFICACAO_REMETENTE` e `WG_NOTIFICACAO_DESTINATARIO` no `.env.local` da aplicação. O Compose carrega os endereços pelo `env_file` do serviço. Os valores usados para interpolar o Compose, como `N8N_DATA_PATH` e `N8N_PUBLIC_URL`, vêm do arquivo opcional `infra/n8n/.env`, lido automaticamente pelo Docker Compose (modelo em `infra/n8n/.env.example`). Recrie somente o contêiner de homologação para carregar a configuração.
 4. Importe o workflow canônico e associe a credencial do Resend ao nó de e-mail. Se a interface exigir um objeto JSON em vez do array canônico, extraia o primeiro elemento para a cópia local `nova-solicitacao-importar.json`, em UTF-8 sem BOM. Essa cópia é ignorada pelo Git.
 5. Com o fluxo inativo, cadastre uma solicitação fictícia e execute pelo gatilho manual. Confira o e-mail, o registro na fila e o status comercial. Execute de novo e confirme que não houve outro envio. Publique após a validação.
 
@@ -117,6 +118,55 @@ ative-o. A chave não deve ser gravada no workflow nem enviada ao navegador.
 
 As chaves não ficam no workflow. O contêiner lê os valores do `.env.local`,
 que já é ignorado pelo Git.
+
+### Chatbot no WhatsApp
+
+O arquivo `workflows/whatsapp-chatbot.json` atende o WhatsApp Cloud API da Meta
+em `/webhook/wg-hidraulica-whatsapp`. O nó `GET` responde à verificação da Meta
+com `WHATSAPP_VERIFY_TOKEN`. O nó `POST` responde `200` imediatamente, ignora
+avisos repetidos, consulta o Gemini com o histórico do contato e envia a resposta
+pela Graph API. O histórico fica nos dados estáticos do workflow e expira após
+24 horas sem mensagens. O contato pode enviar `reiniciar` para recomeçar.
+
+A Graph API aceita o envio antes de entregar a mensagem. Se a entrega falhar, a
+Meta manda depois um aviso com `status: "failed"`. O nó `Extrair falhas de envio`
+recolhe esses avisos e o nó `Registrar falha de envio` encerra a execução com erro.
+O código e o título do erro da Meta aparecem na lista de execuções, por exemplo
+`130497` quando a conta não pode enviar mensagens a usuários de outro país.
+
+1. No Meta for Developers, crie um app do tipo Business com o produto WhatsApp.
+   Em **Configuração da API**, copie o token de acesso e o identificador do número
+   e cadastre os números que receberão mensagens durante os testes.
+2. Preencha no `.env.local`:
+
+```env
+WHATSAPP_VERIFY_TOKEN=um_texto_aleatorio_com_pelo_menos_8_caracteres
+WHATSAPP_ACCESS_TOKEN=token_do_app
+WHATSAPP_PHONE_NUMBER_ID=identificador_do_numero
+WHATSAPP_GRAPH_VERSION=v27.0
+WHATSAPP_ALLOWED_NUMBERS=5514999999999
+```
+
+3. A Meta só chama URLs HTTPS públicas. Em outro terminal, abra um túnel:
+   `cloudflared tunnel --url http://localhost:5678`. Copie a URL `https://...trycloudflare.com`
+   para `N8N_PUBLIC_URL` em `infra/n8n/.env` e recrie o contêiner (`pnpm run n8n:down`
+   e `pnpm run n8n:up`). A URL do túnel rápido muda a cada execução.
+4. Importe e publique o workflow. Em **Configuração** do WhatsApp no app da Meta,
+   informe a URL de callback `https://SUA-URL/webhook/wg-hidraulica-whatsapp`
+   e o mesmo token de verificação. Depois, assine o campo `messages`.
+   Ao trocar de número ou de WABA, confira se o app está inscrito nela
+   (`GET /<WABA_ID>/subscribed_apps`; se vier vazio, faça um `POST` no mesmo caminho)
+   e se o número está registrado na Cloud API (`GET /<PHONE_NUMBER_ID>?fields=status,platform_type`).
+   O registro é feito com `POST /<PHONE_NUMBER_ID>/register` e um PIN de 6 dígitos.
+5. Envie uma mensagem de um número autorizado e confira a execução no n8n.
+
+O token temporário da Meta expira em cerca de 24 horas. Para uso contínuo, gere
+um token permanente de usuário do sistema no Business Manager. A conversa ainda
+não cria uma solicitação no Supabase. Quando a triagem estiver pronta para revisão,
+o fluxo deverá chamar a RPC `criar_solicitacao_worker` com o segredo
+`SUPABASE_QUOTE_SECRET` em `p_segredo`, como faz o cadastro do site. Desde a
+migração `202609010008`, `criar_solicitacao_publica` não pode mais ser chamada
+diretamente pela chave pública.
 
 ### Autorizar o Resend
 

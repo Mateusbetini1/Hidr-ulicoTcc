@@ -102,8 +102,7 @@
             "response": {
               "response": {
                 "fullResponse": true,
-                "neverError": true,
-                "responseFormat": "json"
+                "neverError": true
               }
             }
           }
