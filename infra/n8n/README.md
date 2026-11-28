@@ -162,8 +162,11 @@ WHATSAPP_ALLOWED_NUMBERS=5514999999999
 
 O token temporário da Meta expira em cerca de 24 horas. Para uso contínuo, gere
 um token permanente de usuário do sistema no Business Manager. A conversa ainda
-não cria uma solicitação no Supabase; isso pode ser feito chamando
-`criar_solicitacao_publica` quando a triagem estiver pronta para revisão.
+não cria uma solicitação no Supabase. Quando a triagem estiver pronta para revisão,
+o fluxo deverá chamar a RPC `criar_solicitacao_worker` com o segredo
+`SUPABASE_QUOTE_SECRET` em `p_segredo`, como faz o cadastro do site. Desde a
+migração `202609010008`, `criar_solicitacao_publica` não pode mais ser chamada
+diretamente pela chave pública.
 
 ### Autorizar o Resend
 
