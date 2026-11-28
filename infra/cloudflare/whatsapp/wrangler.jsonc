@@ -1,0 +1,25 @@
+{
+  // Chatbot do WhatsApp. Segredos via wrangler secret put (veja README.md).
+  "name": "wg-whatsapp-bot",
+  "main": "worker.ts",
+  "compatibility_date": "2026-05-15",
+  // A Meta só chama URLs HTTPS públicas: o webhook usa o endereço workers.dev.
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    "GEMINI_CHATBOT_MODEL": "gemini-3.5-flash-lite",
+    "WHATSAPP_GRAPH_VERSION": "v25.0"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "wg-whatsapp-bot",
+      // Banco criado com "wrangler d1 create wg-whatsapp-bot" na conta do projeto.
+      "database_id": "c2b68040-1fbe-4fb2-97b3-54efdfc16e1c",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Limpeza diária dos registros com mais de sete dias.
+  "triggers": { "crons": ["17 6 * * *"] }
+}

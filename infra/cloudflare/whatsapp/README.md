@@ -1,0 +1,158 @@
+# Chatbot do WhatsApp no Cloudflare Workers
+
+O Worker `wg-whatsapp-bot` substitui o workflow `infra/n8n/workflows/whatsapp-chatbot.json`
+para que o atendimento funcione 24 horas sem depender de um computador ligado. Ele atende o
+webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.dev/webhook`.
+
+## Comportamento
+
+- `GET /webhook`: responde à verificação da Meta quando `hub.verify_token` é igual a
+  `WHATSAPP_VERIFY_TOKEN`.
+- `POST /webhook`: confere `X-Hub-Signature-256` (HMAC-SHA256 do corpo com o App Secret).
+  Avisos sem assinatura válida recebem `401`. Com assinatura válida, o Worker responde `200`
+  imediatamente e continua o atendimento em `ctx.waitUntil`.
+- Cada mensagem (`wamid`) é atendida uma única vez, mesmo que a Meta reenvie o aviso.
+- A conversa usa as mesmas instruções, o mesmo esquema de resposta e as mesmas validações do
+  workflow do n8n. Respostas inválidas do Gemini viram a mensagem padrão de indisponibilidade.
+  Áudio, imagem e outros tipos recebem o aviso de que só texto é lido. `reiniciar` apaga a conversa.
+- Ofensas e provocações não contam como pedido de atendente: o bot pede respeito e continua a
+  triagem. `handoffRequested` vale só para pedido claro de falar com uma pessoa, preço, reclamação
+  ou urgência crítica.
+- Quando o Gemini marca `readyForReview` ou `handoffRequested`, o bot **não usa a reply do Gemini**.
+  Ele envia um texto fixo de encerramento, sem perguntas, com o resumo da triagem e o prazo
+  desejado ("não informado" quando faltar). No pedido de atendente sem nenhum dado coletado,
+  o resumo é omitido. Depois disso, o bot deixa de responder o contato por 24 horas, inclusive a
+  `reiniciar`, e a equipe continua o atendimento pelo WhatsApp. Passado esse prazo, uma nova
+  mensagem começa outra conversa.
+- Antes de encerrar uma triagem pronta, um prazo improvável é confirmado com o cliente **uma vez
+  por conversa**: "anos" no plural, décadas, mais de 12 meses, 52 semanas ou 365 dias, ou um ano
+  diferente do atual e do próximo. O Gemini apenas registra o prazo; a conferência é do Worker,
+  para o cliente não confirmar duas vezes. Se depois disso o prazo continuar improvável, a triagem
+  encerra com ele no resumo e a equipe revisa. Pedidos de atendente encerram sem essa confirmação.
+- Conversas sem mensagens por mais de 24 horas recomeçam do zero.
+- Avisos `status: "failed"` geram o log `whatsapp_entrega_falhou` com o código e o título do
+  erro da Meta, por exemplo `130497`. Recusas da Graph API geram `whatsapp_envio_recusado`.
+  Os logs mostram só os quatro últimos dígitos do contato.
+- Um cron diário (`17 6 * * *`, UTC) apaga conversas e identificadores com mais de sete dias.
+
+## Armazenamento: D1
+
+| Opção | Avaliação |
+|---|---|
+| **D1** (escolhido) | SQLite com gravação condicional atômica: `on conflict do nothing` impede atender a mesma mensagem duas vezes, e `update ... where versao = ?` impede que duas mensagens simultâneas apaguem o histórico uma da outra ou enviem o encerramento duas vezes. O plano Free inclui 100 mil linhas gravadas por dia. A equipe consulta a triagem pelo painel ou por `wrangler d1 execute`. |
+| KV | Consistência eventual (a leitura em outro local pode demorar até 60 s para refletir uma gravação) e 1.000 gravações por dia no Free. A deduplicação e o "encerra uma vez" ficariam sujeitos a corridas. |
+| Supabase | É a fonte dos dados comerciais. Exigiria nova migração e RPCs protegidas por segredo, porque a migração `202609010008` restringe o acesso público, e misturaria o rascunho da conversa com os dados oficiais. Fica para a etapa que criar a solicitação com `criar_solicitacao_worker`. |
+
+O esquema está em `migrations/0001_conversas.sql`. Uma linha de `conversas` guarda o histórico
+(até 20 mensagens e 12 mil caracteres), a triagem validada, os sinais `pronta_para_revisao` e
+`pediu_atendente`, `encerrada_em` e a `versao` usada na gravação condicional.
+
+Consulta das triagens encerradas, sem o histórico:
+
+```powershell
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select numero, triagem, pronta_para_revisao, pediu_atendente, datetime(encerrada_em / 1000, 'unixepoch') as encerrada from conversas where encerrada_em is not null order by encerrada_em desc"
+```
+
+Para testar de novo sem esperar 24 horas, apague a conversa de um número. O comando remove o
+histórico, a triagem e o silêncio, e a próxima mensagem desse contato começa uma conversa nova.
+Use somente dígitos, com o 55 e o DDD, como o número aparece no WhatsApp:
+
+```powershell
+$numero = '5514999999999'
+if ($numero -notmatch '^\d{10,15}$') { throw 'Use somente dígitos, com 55 e DDD.' }
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "delete from conversas where numero = '$numero'"
+```
+
+## Configuração
+
+Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL` e `WHATSAPP_GRAPH_VERSION`.
+
+Secrets, cadastrados com `wrangler secret put`:
+
+| Secret | Origem |
+|---|---|
+| `WHATSAPP_VERIFY_TOKEN` | Texto aleatório com pelo menos 8 caracteres, igual ao informado na Meta |
+| `WHATSAPP_APP_SECRET` | Meta for Developers → app → Configurações → Básico → Chave secreta do app |
+| `WHATSAPP_ACCESS_TOKEN` | Token permanente do usuário do sistema com acesso à WABA |
+| `WHATSAPP_PHONE_NUMBER_ID` | Identificador do número em WhatsApp → Configuração da API |
+| `GEMINI_API_KEY` | Google AI Studio |
+| `WHATSAPP_ALLOWED_NUMBERS` | Opcional. Números autorizados, separados por vírgula. Sem ele, o bot responde a qualquer número |
+
+Sem `WHATSAPP_VERIFY_TOKEN`, a verificação responde `403`. Sem os demais secrets obrigatórios,
+o `POST` responde `503` e nada é processado.
+
+## Validação local
+
+Na raiz do repositório, com as dependências instaladas:
+
+```powershell
+node --test tests/whatsapp-worker.test.mjs
+node node_modules/typescript/bin/tsc --noEmit --incremental false
+node node_modules/eslint/bin/eslint.js infra/cloudflare/whatsapp/worker.ts tests/whatsapp-worker.test.mjs
+
+$wrangler = (Resolve-Path -LiteralPath 'node_modules/wrangler/bin/wrangler.js').Path
+$config = 'infra/cloudflare/whatsapp/wrangler.jsonc'
+$env:WRANGLER_SEND_METRICS = 'false'
+$env:CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV = 'false'
+# O --outdir relativo seria resolvido a partir da pasta do wrangler.jsonc.
+node $wrangler deploy --dry-run --config $config --outdir (Join-Path $PWD 'output/whatsapp-worker/dry-run')
+```
+
+Os testes executam a migração real em um SQLite em memória e simulam a Meta, o Gemini e a
+Graph API.
+
+## Publicação
+
+1. Entre na conta Cloudflare do projeto e confira a conta antes de qualquer comando que altere recursos.
+   Com mais de uma conta, fixe o identificador da conta do projeto na sessão.
+
+   ```powershell
+   node $wrangler login
+   node $wrangler whoami
+   $env:CLOUDFLARE_ACCOUNT_ID = '<id da conta do projeto exibido pelo whoami>'
+   ```
+
+2. Crie o banco, copie o `database_id` exibido para `wrangler.jsonc` e aplique a migração.
+
+   ```powershell
+   node $wrangler d1 create wg-whatsapp-bot
+   node $wrangler d1 migrations apply wg-whatsapp-bot --remote --config $config
+   ```
+
+3. Publique e cadastre os secrets. Sem eles, o Worker recusa os avisos.
+
+   ```powershell
+   node $wrangler deploy --config $config
+   foreach ($nome in 'WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'GEMINI_API_KEY') {
+       node $wrangler secret put $nome --config $config
+       if ($LASTEXITCODE -ne 0) { throw "Falha ao cadastrar $nome." }
+   }
+   node $wrangler secret list --config $config
+   ```
+
+4. Teste a verificação com o token cadastrado. A resposta deve ser `123`.
+
+   ```powershell
+   Invoke-WebRequest -UseBasicParsing "https://wg-whatsapp-bot.<subdomínio>.workers.dev/webhook?hub.mode=subscribe&hub.verify_token=<token>&hub.challenge=123"
+   ```
+
+5. Na Meta, em WhatsApp → Configuração, troque a URL de callback para
+   `https://wg-whatsapp-bot.<subdomínio>.workers.dev/webhook`, informe o mesmo token e
+   confirme que o campo `messages` continua assinado. Envie uma mensagem de teste e acompanhe:
+
+   ```powershell
+   node $wrangler tail wg-whatsapp-bot --format pretty
+   ```
+
+Para voltar ao n8n, basta apontar a URL de callback da Meta de volta para o túnel do n8n.
+O Worker continua publicado, mas não recebe mais avisos.
+
+## Limites do plano Free
+
+Cada mensagem usa uma chamada ao Gemini e uma à Graph API. Quando duas mensagens do mesmo
+contato chegam juntas, a que perdeu a gravação consulta o Gemini de novo com o histórico atualizado,
+até três vezes, mas só começa uma nova tentativa se tiverem passado menos de 12 s. Com os timeouts
+de 10 s (Gemini) e 8 s (Graph API), o atendimento fica dentro dos cerca de 30 s que o `waitUntil`
+mantém após a resposta. O tempo de CPU por requisição é pequeno, pois o Worker passa quase todo
+o tempo aguardando a rede. [Limites do Workers](https://developers.cloudflare.com/workers/platform/limits/),
+[limites do D1](https://developers.cloudflare.com/d1/platform/limits/)
