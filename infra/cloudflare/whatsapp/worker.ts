@@ -15,11 +15,25 @@ const maxCorpoBytes = 256 * 1024;
 const servicos = ['fabricacao', 'manutencao', 'reforma', 'nao_sei'] as const;
 const camposTexto = ['aplicacao', 'quantidade', 'medidas', 'problema', 'prazoDesejado'] as const;
 const comandoReiniciar = /^(reiniciar|recomeçar|recomecar|nova conversa)$/i;
+// Complementos que o cliente pode acrescentar a um pedido encerrado.
+const limiteDeComplementos = 3;
+// Ids dos botões do menu enviado durante o silêncio. Títulos têm no máximo 20 caracteres.
+const botoes = {
+  adicionar: { id: 'adicionar_informacao', title: 'Adicionar informação' },
+  nova: { id: 'nova_solicitacao', title: 'Nova solicitação' },
+} as const;
 
 const textos = {
   reiniciada: 'Conversa reiniciada. Me conte: qual serviço você precisa para o seu cilindro hidráulico?',
   somenteTexto: 'Por enquanto eu só consigo ler mensagens de texto. Pode me escrever o que você precisa?',
   falha: 'Desculpe, não consegui responder agora. Tente de novo em alguns minutos.',
+  pedidoRecebido: 'Seu pedido já foi recebido, e a equipe comercial da WG Hidráulica vai responder por aqui. ' +
+    'Se quiser, você pode acrescentar uma informação ao pedido ou começar uma nova solicitação.',
+  pedirComplemento: 'Pode escrever a informação que você quer acrescentar ao seu pedido.',
+  complementoRecebido: 'Informação adicionada ao seu pedido.',
+  limiteDeComplementos: 'A equipe já tem as informações do seu pedido e vai responder por este WhatsApp.',
+  novaSolicitacao: 'Certo! Vamos começar uma nova solicitação. Qual serviço você precisa para o seu cilindro hidráulico?',
+  pedidoExpirado: 'Esse pedido já foi encaminhado para a equipe. Me conte o que você precisa e começamos uma nova solicitação.',
 };
 
 const instrucoes = [
@@ -114,7 +128,13 @@ type Servico = (typeof servicos)[number];
 type Triagem = { servico: Servico } & Record<(typeof camposTexto)[number], string>;
 type Mensagem = { role: 'user' | 'assistant'; content: string };
 type Conversa = { mensagens: Mensagem[]; triagem: Triagem };
-type Recebida = { de: string; mensagemId: string; tipo: string; texto: string };
+// botao: id do botão clicado (mensagem interactive/button_reply), ou '' para as demais.
+type Recebida = { de: string; mensagemId: string; tipo: string; texto: string; botao: string };
+type Etapa = 'escolha' | 'complemento' | 'limite_avisado';
+type Observacao = { texto: string; criada_em: number };
+type Conteudo =
+  | { type: 'text'; text: { preview_url: false; body: string } }
+  | { type: 'interactive'; interactive: Record<string, unknown> };
 type FalhaDeEntrega = {
   mensagemId: string;
   contato: string;
@@ -130,6 +150,8 @@ type LinhaConversa = {
   atualizada_em: number;
   versao: number;
   prazo_em_confirmacao: string | null;
+  pedido_id: number | null;
+  etapa: Etapa | null;
 };
 type RespostaGemini =
   | { ok: true; resposta: string; triagem: Triagem; readyForReview: boolean; handoffRequested: boolean }
@@ -208,7 +230,13 @@ function extrair(aviso: unknown, env: Env) {
         const texto = mensagem.type === 'text' && isObject(mensagem.text) && typeof mensagem.text.body === 'string'
           ? mensagem.text.body.trim().slice(0, 1000)
           : '';
-        recebidas.push({ de, mensagemId: mensagem.id, tipo: String(mensagem.type ?? ''), texto });
+        // Clique em botão de resposta: só os ids do nosso menu são aceitos.
+        const resposta = mensagem.type === 'interactive' && isObject(mensagem.interactive) &&
+          mensagem.interactive.type === 'button_reply' && isObject(mensagem.interactive.button_reply)
+          ? mensagem.interactive.button_reply.id
+          : null;
+        const botao = resposta === botoes.adicionar.id || resposta === botoes.nova.id ? resposta : '';
+        recebidas.push({ de, mensagemId: mensagem.id, tipo: String(mensagem.type ?? ''), texto, botao });
       }
 
       // A Meta aceita o envio e só depois avisa se a entrega falhou.
@@ -283,6 +311,39 @@ function mensagemDeEncerramento(triagem: Triagem, pediuAtendente: boolean) {
     'A equipe vai dar retorno por este WhatsApp.',
   ].join('\n');
 }
+
+// Data e hora no fuso da empresa, por exemplo "29/11/2026 às 08:15".
+const formatoDataHora = new Intl.DateTimeFormat('pt-BR', {
+  timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+function dataHora(instante: number) {
+  // Montada por partes para não depender do separador que cada runtime usa entre data e hora.
+  const p = Object.fromEntries(formatoDataHora.formatToParts(instante).map((parte) => [parte.type, parte.value]));
+  return `${p.day}/${p.month}/${p.year} às ${p.hour}:${p.minute}`;
+}
+
+function observacoesDoResumo(observacoes: Observacao[]) {
+  if (!observacoes.length) return [];
+  return ['', 'Observações:', ...observacoes.map((o) => `• ${dataHora(o.criada_em)}: ${limparValor(o.texto)}`)];
+}
+
+// Confirmação do complemento: reenvia o resumo do pedido, agora com as observações. Não faz perguntas.
+function mensagemDeComplemento(triagem: Triagem, observacoes: Observacao[]) {
+  return [
+    textos.complementoRecebido,
+    '', 'Resumo do pedido:', resumo(triagem), ...observacoesDoResumo(observacoes), '',
+    'A equipe vai dar retorno por este WhatsApp.',
+  ].join('\n');
+}
+
+const menuDoPedido = (): Conteudo => ({
+  type: 'interactive',
+  interactive: {
+    type: 'button',
+    body: { text: textos.pedidoRecebido },
+    action: { buttons: [botoes.adicionar, botoes.nova].map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title } })) },
+  },
+});
 
 const mensagemDeConfirmacaoDoPrazo = (prazo: string) =>
   `Antes de encaminhar, só confirmando o prazo desejado: "${limparValor(prazo)}". Está correto? Se não estiver, me diga o prazo certo.`;
@@ -405,17 +466,17 @@ async function chamarGemini(env: Env, pedido: unknown): Promise<RespostaGemini> 
   }
 }
 
-async function enviar(env: Env, para: string, texto: string) {
+const enviar = (env: Env, para: string, texto: string) =>
+  enviarConteudo(env, para, { type: 'text', text: { preview_url: false, body: texto } });
+
+async function enviarConteudo(env: Env, para: string, conteudo: Conteudo) {
   try {
     const resposta = await fetch(
       `${graphOrigin}/${env.WHATSAPP_GRAPH_VERSION}/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp', recipient_type: 'individual', to: para,
-          type: 'text', text: { preview_url: false, body: texto },
-        }),
+        body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: para, ...conteudo }),
         redirect: 'manual',
         signal: AbortSignal.timeout(graphTimeoutMs),
       },
@@ -456,26 +517,140 @@ async function salvar(
       'prazo_em_confirmacao, atualizada_em, versao) values (?, ?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
     ).bind(numero, ...valores).run()
     : await db.prepare(
+      // Triagem ativa não pertence a nenhum pedido; o vínculo é criado no encerramento.
       'update conversas set mensagens = ?, triagem = ?, pronta_para_revisao = ?, pediu_atendente = ?, ' +
-      'encerrada_em = ?, prazo_em_confirmacao = ?, atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?',
+      'encerrada_em = ?, prazo_em_confirmacao = ?, atualizada_em = ?, pedido_id = null, etapa = null, ' +
+      'versao = versao + 1 where numero = ? and versao = ?',
     ).bind(...valores, numero, versao).run();
   return resultado.meta.changes === 1;
+}
+
+// Copia a conversa encerrada para pedidos e liga a conversa ao pedido. Só uma execução vence:
+// a cópia exige que a conversa ainda não tenha pedido.
+async function garantirPedido(db: D1Database, numero: string): Promise<number | null> {
+  const criado = await db.prepare(
+    'insert into pedidos (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrado_em) ' +
+    'select numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em from conversas ' +
+    'where numero = ? and encerrada_em is not null and pedido_id is null returning id',
+  ).bind(numero).first<{ id: number }>();
+  if (criado) {
+    await db.prepare('update conversas set pedido_id = ? where numero = ? and pedido_id is null').bind(criado.id, numero).run();
+  }
+  const linha = await db.prepare('select pedido_id from conversas where numero = ?').bind(numero).first<{ pedido_id: number | null }>();
+  // Se outra execução ligou primeiro, descarta a cópia duplicada.
+  if (criado && linha?.pedido_id !== criado.id) await db.prepare('delete from pedidos where id = ?').bind(criado.id).run();
+  return linha?.pedido_id ?? null;
+}
+
+async function lerObservacoes(db: D1Database, pedidoId: number) {
+  const { results } = await db.prepare('select texto, criada_em from observacoes_pedido where pedido_id = ? order by id')
+    .bind(pedidoId).all<Observacao>();
+  return results;
+}
+
+// Muda a etapa pós-encerramento com a mesma gravação condicional da conversa.
+async function mudarEtapa(db: D1Database, numero: string, versao: number, etapa: Etapa | null) {
+  const r = await db.prepare('update conversas set etapa = ?, versao = versao + 1 where numero = ? and versao = ?')
+    .bind(etapa, numero, versao).run();
+  return r.meta.changes === 1;
+}
+
+// Nova solicitação: a conversa recomeça e o pedido anterior continua em pedidos.
+async function recomecar(db: D1Database, numero: string, versao: number, agora: number) {
+  const r = await db.prepare(
+    "update conversas set mensagens = '[]', triagem = ?, pronta_para_revisao = 0, pediu_atendente = 0, " +
+    'encerrada_em = null, prazo_em_confirmacao = null, pedido_id = null, etapa = null, atualizada_em = ?, ' +
+    'versao = versao + 1 where numero = ? and versao = ?',
+  ).bind(JSON.stringify(triagemVazia()), agora, numero, versao).run();
+  return r.meta.changes === 1;
+}
+
+// Atendimento durante o silêncio de 24 horas após o encerramento.
+async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa, env: Env, agora: number): Promise<'ok' | 'conflito'> {
+  const db = env.DB;
+  const contato = mascarar(recebida.de);
+  if (recebida.botao === botoes.nova.id || comandoReiniciar.test(recebida.texto)) {
+    await garantirPedido(db, recebida.de);
+    if (!(await recomecar(db, recebida.de, linha.versao, agora))) return 'conflito';
+    console.info('whatsapp_nova_solicitacao', { contato });
+    await enviar(env, recebida.de, textos.novaSolicitacao);
+    return 'ok';
+  }
+
+  const pedidoId = linha.pedido_id ?? await garantirPedido(db, recebida.de);
+  if (pedidoId === null) return 'conflito';
+  // garantirPedido não altera a versão, então a linha lida continua válida para as gravações abaixo.
+  const observacoes = await lerObservacoes(db, pedidoId);
+  const noLimite = observacoes.length >= limiteDeComplementos;
+
+  if (recebida.botao === botoes.adicionar.id) {
+    if (noLimite) {
+      if (!(await mudarEtapa(db, recebida.de, linha.versao, 'limite_avisado'))) return 'conflito';
+      await enviar(env, recebida.de, textos.limiteDeComplementos);
+      return 'ok';
+    }
+    if (!(await mudarEtapa(db, recebida.de, linha.versao, 'complemento'))) return 'conflito';
+    await enviar(env, recebida.de, textos.pedirComplemento);
+    return 'ok';
+  }
+
+  // Depois do menu, texto digitado em vez do clique também é informação adicional.
+  if ((linha.etapa === 'escolha' || linha.etapa === 'complemento') && !noLimite) {
+    if (!recebida.texto) {
+      await enviar(env, recebida.de, textos.somenteTexto);
+      return 'ok';
+    }
+    if (!(await mudarEtapa(db, recebida.de, linha.versao, null))) return 'conflito';
+    await db.prepare('insert into observacoes_pedido (pedido_id, texto, criada_em) values (?, ?, ?)')
+      .bind(pedidoId, recebida.texto, agora).run();
+    console.info('whatsapp_complemento_registrado', { contato, total: observacoes.length + 1 });
+    const pedido = await db.prepare('select triagem from pedidos where id = ?').bind(pedidoId).first<{ triagem: string }>();
+    const triagem = pedido ? lerConversa({ ...linha, mensagens: '[]', triagem: pedido.triagem }).triagem : triagemVazia();
+    await enviar(env, recebida.de, mensagemDeComplemento(triagem, [...observacoes, { texto: recebida.texto, criada_em: agora }]));
+    return 'ok';
+  }
+
+  // No limite, o aviso vai uma vez; depois o contato fica em silêncio até o fim das 24 horas.
+  if (noLimite) {
+    if (linha.etapa === 'limite_avisado') {
+      console.info('whatsapp_contato_com_a_equipe', { contato });
+      return 'ok';
+    }
+    if (!(await mudarEtapa(db, recebida.de, linha.versao, 'limite_avisado'))) return 'conflito';
+    await enviar(env, recebida.de, textos.limiteDeComplementos);
+    return 'ok';
+  }
+
+  if (!(await mudarEtapa(db, recebida.de, linha.versao, 'escolha'))) return 'conflito';
+  console.info('whatsapp_menu_do_pedido', { contato });
+  await enviarConteudo(env, recebida.de, menuDoPedido());
+  return 'ok';
 }
 
 async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito'> {
   const agora = Date.now();
   const linha = await env.DB
-    .prepare('select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao from conversas where numero = ?')
+    .prepare(
+      'select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao, pedido_id, etapa ' +
+      'from conversas where numero = ?',
+    )
     .bind(recebida.de)
     .first<LinhaConversa>();
 
   if (linha && linha.encerrada_em !== null && agora - linha.encerrada_em < dia) {
-    console.info('whatsapp_contato_com_a_equipe', { contato: mascarar(recebida.de) });
-    return 'ok';
+    return atenderAposEncerramento(recebida, linha, env, agora);
   }
   // Conversa encerrada há mais de 24 h ou parada há mais de 24 h recomeça do zero.
+  // O pedido encerrado continua salvo em pedidos.
   const ativa = linha && linha.encerrada_em === null && agora - linha.atualizada_em <= dia ? linha : null;
   const anterior = ativa ? lerConversa(ativa) : { mensagens: [], triagem: triagemVazia() };
+  if (linha?.encerrada_em != null) await garantirPedido(env.DB, recebida.de);
+
+  // Botão de um menu antigo, depois das 24 horas ou de uma nova solicitação.
+  if (recebida.botao) {
+    await enviar(env, recebida.de, recebida.botao === botoes.nova.id ? textos.novaSolicitacao : textos.pedidoExpirado);
+    return 'ok';
+  }
 
   if (comandoReiniciar.test(recebida.texto)) {
     if (linha) {
@@ -541,6 +716,7 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   );
   if (!salvo) return 'conflito';
   if (encerradaEm !== null) {
+    await garantirPedido(env.DB, recebida.de);
     console.info('whatsapp_triagem_encerrada', {
       contato: mascarar(recebida.de), prontaParaRevisao: gemini.readyForReview, pediuAtendente: gemini.handoffRequested,
     });

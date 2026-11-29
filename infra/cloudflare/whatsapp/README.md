@@ -30,9 +30,21 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
 - Quando o Gemini marca `readyForReview` ou `handoffRequested`, o bot **não usa a reply do Gemini**.
   Ele envia um texto fixo de encerramento, sem perguntas, com o resumo da triagem e o prazo
   desejado ("não informado" quando faltar). No pedido de atendente sem nenhum dado coletado,
-  o resumo é omitido. Depois disso, o bot deixa de responder o contato por 24 horas, inclusive a
-  `reiniciar`, e a equipe continua o atendimento pelo WhatsApp. Passado esse prazo, uma nova
-  mensagem começa outra conversa.
+  o resumo é omitido. A triagem é copiada para a tabela `pedidos`, e a equipe continua o
+  atendimento pelo WhatsApp. Passadas 24 horas, uma nova mensagem começa outra conversa.
+- Durante essas 24 horas, o bot não volta à triagem. Uma mensagem do contato recebe uma mensagem
+  interativa (reply buttons) avisando que o pedido foi recebido, com os botões **Adicionar
+  informação** e **Nova solicitação**:
+  - *Adicionar informação* pede o complemento. O texto seguinte é gravado em
+    `observacoes_pedido`, com data e hora, e o bot confirma reenviando o resumo do pedido com as
+    observações. Depois volta ao silêncio. Texto digitado logo após o menu, sem clicar, também
+    vale como complemento. São aceitos até 3 complementos por pedido; depois disso, o bot avisa
+    uma vez que a equipe já tem as informações e fica em silêncio (um clique explícito no botão
+    ainda recebe o aviso).
+  - *Nova solicitação* (ou `reiniciar`) começa uma triagem nova. O pedido anterior e suas
+    observações continuam em `pedidos` e `observacoes_pedido`.
+  - Um botão de menu antigo, clicado depois das 24 horas, recebe uma resposta curta e não altera
+    nenhum pedido.
 - Antes de encerrar uma triagem pronta, um prazo improvável é confirmado com o cliente **uma vez
   por conversa**: "anos" no plural, décadas, mais de 12 meses, 52 semanas ou 365 dias, ou um ano
   diferente do atual e do próximo. O Gemini apenas registra o prazo; a conferência é do Worker,
@@ -56,10 +68,15 @@ O esquema está em `migrations/0001_conversas.sql`. Uma linha de `conversas` gua
 (até 20 mensagens e 12 mil caracteres), a triagem validada, os sinais `pronta_para_revisao` e
 `pediu_atendente`, `encerrada_em` e a `versao` usada na gravação condicional.
 
-Consulta das triagens encerradas, sem o histórico:
+A migração `0003_pedidos_e_observacoes.sql` acrescenta `pedidos` (cópia da triagem no
+encerramento), `observacoes_pedido` (complementos com data e hora) e, em `conversas`, o
+`pedido_id` da conversa encerrada e a `etapa` do atendimento depois do encerramento. A limpeza
+diária apaga só `conversas` e `mensagens_processadas`; pedidos e observações ficam guardados.
+
+Consulta dos pedidos com as observações, sem o histórico da conversa:
 
 ```powershell
-node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select numero, triagem, pronta_para_revisao, pediu_atendente, datetime(encerrada_em / 1000, 'unixepoch') as encerrada from conversas where encerrada_em is not null order by encerrada_em desc"
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select p.id, p.numero, p.triagem, p.pronta_para_revisao, p.pediu_atendente, datetime(p.encerrado_em / 1000, 'unixepoch', '-3 hours') as encerrado, group_concat(datetime(o.criada_em / 1000, 'unixepoch', '-3 hours') || ' ' || o.texto, ' | ') as observacoes from pedidos p left join observacoes_pedido o on o.pedido_id = p.id group by p.id order by p.encerrado_em desc"
 ```
 
 Para testar de novo sem esperar 24 horas, apague a conversa de um número. O comando remove o
