@@ -74,7 +74,7 @@ function simularRede(t, { gemini = () => respostaGemini('Qual a aplicação do c
     assert.equal(origin, 'https://graph.facebook.com');
     assert.equal(pathname, `/v25.0/${segredos.WHATSAPP_PHONE_NUMBER_ID}/messages`);
     assert.equal(options.headers.Authorization, `Bearer ${segredos.WHATSAPP_ACCESS_TOKEN}`);
-    chamadas.enviadas.push({ para: body.to, texto: body.text.body, corpo: body });
+    chamadas.enviadas.push({ para: body.to, tipo: body.type, texto: body.text?.body ?? body.interactive?.body?.text, corpo: body });
     return graph(body);
   });
   return { chamadas, logs };
@@ -236,7 +236,7 @@ test('ignora partes de raciocínio do Gemini ao ler a resposta', async (t) => {
 });
 
 for (const [sinal, extra] of [['readyForReview', { readyForReview: true }], ['handoffRequested', { handoffRequested: true }]]) {
-  test(`${sinal} envia o encerramento uma vez e silencia o contato por 24 horas`, async (t) => {
+  test(`${sinal} envia o encerramento uma vez, guarda o pedido e não volta à triagem por 24 horas`, async (t) => {
     const env = ambiente();
     let agora = Date.UTC(2026, 10, 28, 12);
     t.mock.method(Date, 'now', () => agora);
@@ -248,20 +248,31 @@ for (const [sinal, extra] of [['readyForReview', { readyForReview: true }], ['ha
     assert.equal(chamadas.enviadas.length, 1);
     assert.doesNotMatch(chamadas.enviadas[0].texto, /\?/);
     assert.match(chamadas.enviadas[0].texto, /equipe comercial da WG Hidráulica/);
-    assert.equal(env.DB.linhas('conversas')[0].encerrada_em, agora);
+    const [conversa] = env.DB.linhas('conversas');
+    assert.equal(conversa.encerrada_em, agora);
     assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_triagem_encerrada'));
+    const [pedido] = env.DB.linhas('pedidos');
+    assert.equal(conversa.pedido_id, pedido.id, 'o encerramento cria o pedido e liga a conversa a ele');
+    assert.equal(pedido.encerrado_em, agora);
+    assert.equal(pedido.numero, numero);
 
+    // Durante o silêncio, a mensagem recebe o menu do pedido, sem voltar ao Gemini.
     agora += dia - 1;
     await enviarMensagem(env, 'wamid.2', 'Alguém aí?');
-    await enviarMensagem(env, 'wamid.3', 'reiniciar');
-    assert.equal(chamadas.enviadas.length, 1, 'nenhuma resposta durante o atendimento humano');
+    assert.equal(chamadas.enviadas.length, 2);
+    assert.equal(chamadas.enviadas[1].tipo, 'interactive');
     assert.equal(chamadas.gemini.length, 1);
 
+    // Passadas as 24 horas, uma nova mensagem começa outra conversa; o pedido continua salvo.
     agora += 2;
     await enviarMensagem(env, 'wamid.4', 'Oi, tenho outro pedido');
-    assert.equal(chamadas.enviadas.length, 2);
+    assert.equal(chamadas.enviadas.length, 3);
     assert.deepEqual(chamadas.gemini[1].contents, [{ role: 'user', parts: [{ text: 'Oi, tenho outro pedido' }] }]);
-    assert.equal(env.DB.linhas('conversas')[0].encerrada_em, null);
+    const [depois] = env.DB.linhas('conversas');
+    assert.equal(depois.encerrada_em, null);
+    assert.equal(depois.pedido_id, null);
+    assert.equal(depois.etapa, null);
+    assert.equal(env.DB.linhas('pedidos').length, 1);
   });
 }
 
@@ -519,6 +530,195 @@ test('conversa gravada antes da correção, com nao_sei nos campos livres, é li
   assert.match(chamadas.gemini[0].systemInstruction.parts[0].text, /"aplicacao":"","quantidade":"","medidas":"","problema":""/);
   // Sem nenhum dado real, o pedido de atendente encerra sem resumo.
   assert.equal(chamadas.enviadas[0].texto, 'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.');
+});
+
+// Menu do pedido durante o silêncio de 24 horas.
+const triagemFechada = triagem({ aplicacao: 'Prensa', quantidade: '2', medidas: 'Haste 50 mm', problema: 'Vazamento', prazoDesejado: '15 dias' });
+const clique = (id, botao) => ({ id, from: numero, type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: botao, title: 'x' } } });
+const clicar = (env, id, botao) => postar(env, avisoDeMensagens([clique(id, botao)])).concluir();
+
+function cenarioEncerrado(t) {
+  const env = ambiente();
+  let agora = Date.UTC(2026, 10, 29, 11, 0);
+  t.mock.method(Date, 'now', () => agora);
+  const rede = simularRede(t, { gemini: () => respostaGemini('', { readyForReview: true, triage: triagemFechada }) });
+  return { env, ...rede, avancar: (ms) => { agora += ms; return agora; }, agora: () => agora };
+}
+
+test('mensagem durante o silêncio recebe o menu com os dois botões', async (t) => {
+  const { env, chamadas, avancar } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  avancar(60_000);
+  await enviarMensagem(env, 'wamid.2', 'oi?');
+  const menu = chamadas.enviadas[1];
+  assert.equal(menu.tipo, 'interactive');
+  assert.deepEqual(menu.corpo.interactive, {
+    type: 'button',
+    body: { text: 'Seu pedido já foi recebido, e a equipe comercial da WG Hidráulica vai responder por aqui. Se quiser, você pode acrescentar uma informação ao pedido ou começar uma nova solicitação.' },
+    action: { buttons: [
+      { type: 'reply', reply: { id: 'adicionar_informacao', title: 'Adicionar informação' } },
+      { type: 'reply', reply: { id: 'nova_solicitacao', title: 'Nova solicitação' } },
+    ] },
+  });
+  for (const b of menu.corpo.interactive.action.buttons) assert.ok(b.reply.title.length <= 20, 'limite da Cloud API para o título');
+  assert.equal(env.DB.linhas('conversas')[0].etapa, 'escolha');
+  assert.equal(chamadas.gemini.length, 1, 'o menu não consulta o Gemini');
+});
+
+test('Adicionar informação pede o complemento, grava com data e hora e reenvia o resumo com as observações', async (t) => {
+  const { env, chamadas, logs, avancar } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'oi');
+  await clicar(env, 'wamid.3', 'adicionar_informacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Pode escrever a informação que você quer acrescentar ao seu pedido.');
+  assert.equal(env.DB.linhas('conversas')[0].etapa, 'complemento');
+
+  const instante = avancar(5 * 60_000);
+  await enviarMensagem(env, 'wamid.4', 'É urgente? A máquina está parada.');
+  const [obs] = env.DB.linhas('observacoes_pedido');
+  assert.equal(obs.pedido_id, env.DB.linhas('pedidos')[0].id);
+  assert.equal(obs.texto, 'É urgente? A máquina está parada.');
+  assert.equal(obs.criada_em, instante);
+  assert.ok(logs.info.some(([evento, dados]) => evento === 'whatsapp_complemento_registrado' && dados.total === 1));
+
+  const confirmacao = chamadas.enviadas.at(-1).texto;
+  assert.equal(confirmacao, [
+    'Informação adicionada ao seu pedido.', '', 'Resumo do pedido:',
+    '• Serviço: Reforma', '• Aplicação: Prensa', '• Quantidade: 2', '• Medidas: Haste 50 mm',
+    '• Problema: Vazamento', '• Prazo desejado: 15 dias',
+    '', 'Observações:', '• 29/11/2026 às 08:05: É urgente A máquina está parada.',
+    '', 'A equipe vai dar retorno por este WhatsApp.',
+  ].join('\n'));
+  assert.doesNotMatch(confirmacao, /\?/, 'a confirmação não faz perguntas');
+  assert.equal(env.DB.linhas('conversas')[0].etapa, null, 'volta ao silêncio');
+  assert.equal(chamadas.gemini.length, 1);
+
+  // De volta ao silêncio, a próxima mensagem traz o menu de novo.
+  await enviarMensagem(env, 'wamid.5', 'obrigado');
+  assert.equal(chamadas.enviadas.at(-1).tipo, 'interactive');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 1);
+});
+
+test('texto digitado depois do menu, sem clicar, é tratado como informação adicional', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'oi');
+  await enviarMensagem(env, 'wamid.3', 'Esqueci: são 3 cilindros, não 2');
+  assert.deepEqual(env.DB.linhas('observacoes_pedido').map((o) => o.texto), ['Esqueci: são 3 cilindros, não 2']);
+  assert.match(chamadas.enviadas.at(-1).texto, /^Informação adicionada ao seu pedido\./);
+  // Áudio ou imagem no lugar do complemento pedem texto, sem gravar nada.
+  await enviarMensagem(env, 'wamid.4', 'oi');
+  await postar(env, avisoDeMensagens([{ id: 'wamid.5', from: numero, type: 'audio' }])).concluir();
+  assert.match(chamadas.enviadas.at(-1).texto, /só consigo ler mensagens de texto/);
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 1);
+});
+
+test('aceita no máximo 3 complementos por pedido e depois só avisa uma vez', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  for (let i = 1; i <= 3; i++) {
+    await clicar(env, `wamid.c${i}`, 'adicionar_informacao');
+    await enviarMensagem(env, `wamid.t${i}`, `complemento ${i}`);
+  }
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 3);
+  const enviadasAntes = chamadas.enviadas.length;
+
+  await clicar(env, 'wamid.c4', 'adicionar_informacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'A equipe já tem as informações do seu pedido e vai responder por este WhatsApp.');
+  await enviarMensagem(env, 'wamid.t4', 'mais uma coisa');
+  await enviarMensagem(env, 'wamid.t5', 'e outra');
+  assert.equal(chamadas.enviadas.length, enviadasAntes + 1, 'depois do aviso, silêncio');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 3);
+
+  // Mesmo no limite, um clique explícito em "Adicionar informação" recebe o aviso.
+  await clicar(env, 'wamid.c5', 'adicionar_informacao');
+  assert.equal(chamadas.enviadas.length, enviadasAntes + 2);
+});
+
+test('limite também vale quando o cliente escreve sem clicar', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  for (let i = 1; i <= 3; i++) {
+    await enviarMensagem(env, `wamid.m${i}`, 'oi');
+    await enviarMensagem(env, `wamid.t${i}`, `complemento ${i}`);
+  }
+  await enviarMensagem(env, 'wamid.x1', 'oi');
+  await enviarMensagem(env, 'wamid.x2', 'complemento 4');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 3);
+  assert.equal(chamadas.enviadas.at(-1).texto, 'A equipe já tem as informações do seu pedido e vai responder por este WhatsApp.');
+  assert.equal(chamadas.enviadas.filter((e) => /A equipe já tem as informações/.test(e.texto)).length, 1);
+});
+
+test('Nova solicitação mantém o pedido anterior e começa uma triagem nova', async (t) => {
+  const { env, chamadas, logs } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'oi');
+  await enviarMensagem(env, 'wamid.3', 'complemento do primeiro pedido');
+  await clicar(env, 'wamid.4', 'nova_solicitacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo! Vamos começar uma nova solicitação. Qual serviço você precisa para o seu cilindro hidráulico?');
+  assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_nova_solicitacao'));
+  const [conversa] = env.DB.linhas('conversas');
+  assert.equal(conversa.encerrada_em, null);
+  assert.equal(conversa.pedido_id, null);
+  assert.equal(conversa.mensagens, '[]');
+  const [primeiro] = env.DB.linhas('pedidos');
+  assert.deepEqual(JSON.parse(primeiro.triagem), triagemFechada, 'o pedido anterior não é apagado');
+  assert.equal(env.DB.linhas('observacoes_pedido')[0].pedido_id, primeiro.id);
+
+  // A triagem nova começa sem o histórico anterior e, ao encerrar, gera outro pedido.
+  await enviarMensagem(env, 'wamid.5', 'Agora quero fabricar');
+  assert.deepEqual(chamadas.gemini.at(-1).contents, [{ role: 'user', parts: [{ text: 'Agora quero fabricar' }] }]);
+  assert.equal(env.DB.linhas('pedidos').length, 2);
+  assert.notEqual(env.DB.linhas('conversas')[0].pedido_id, primeiro.id);
+  // O complemento do pedido novo não aparece no antigo.
+  await enviarMensagem(env, 'wamid.6', 'oi');
+  await enviarMensagem(env, 'wamid.7', 'complemento do segundo');
+  const porPedido = env.DB.linhas('observacoes_pedido').map((o) => o.pedido_id);
+  assert.equal(new Set(porPedido).size, 2);
+});
+
+test('"reiniciar" durante o silêncio também começa uma nova solicitação', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'reiniciar');
+  assert.match(chamadas.enviadas.at(-1).texto, /^Certo! Vamos começar uma nova solicitação/);
+  assert.equal(env.DB.linhas('pedidos').length, 1);
+  assert.equal(env.DB.linhas('conversas')[0].encerrada_em, null);
+});
+
+test('botão de um menu antigo, depois das 24 horas, recebe resposta coerente', async (t) => {
+  const { env, chamadas, avancar } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  avancar(dia + 1);
+  await clicar(env, 'wamid.2', 'adicionar_informacao');
+  assert.match(chamadas.enviadas.at(-1).texto, /^Esse pedido já foi encaminhado para a equipe/);
+  await clicar(env, 'wamid.3', 'nova_solicitacao');
+  assert.match(chamadas.enviadas.at(-1).texto, /^Certo! Vamos começar uma nova solicitação/);
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 0);
+  assert.equal(chamadas.gemini.length, 1);
+});
+
+test('ids de botão desconhecidos não são aceitos como clique', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'oi');
+  await clicar(env, 'wamid.3', 'qualquer_coisa');
+  // Clique desconhecido é tratado como mensagem sem texto: pede texto e não grava nada.
+  assert.match(chamadas.enviadas.at(-1).texto, /só consigo ler mensagens de texto/);
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 0);
+});
+
+test('conversa encerrada antes desta versão ganha o pedido no primeiro contato durante o silêncio', async (t) => {
+  const env = ambiente();
+  const agora = Date.now();
+  await env.DB.prepare('insert into conversas (numero, mensagens, triagem, pronta_para_revisao, encerrada_em, atualizada_em) values (?, ?, ?, 1, ?, ?)')
+    .bind(numero, '[]', JSON.stringify(triagemFechada), agora - 60_000, agora - 60_000).run();
+  const { chamadas } = simularRede(t);
+  await enviarMensagem(env, 'wamid.1', 'oi');
+  assert.equal(chamadas.enviadas[0].tipo, 'interactive');
+  const [pedido] = env.DB.linhas('pedidos');
+  assert.deepEqual(JSON.parse(pedido.triagem), triagemFechada);
+  assert.equal(env.DB.linhas('conversas')[0].pedido_id, pedido.id);
 });
 
 test('conversa parada por mais de 24 horas recomeça sem o histórico anterior', async (t) => {
