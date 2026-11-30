@@ -25,6 +25,12 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   (gravado como `reforma`) e **Não sei**. O serviço clicado é gravado pelo Worker. Se o cliente
   responder algo vago, como "não", os botões são reenviados uma vez; se continuar vago, o serviço
   fica "não informado" e a triagem segue.
+- Durante a triagem, o cliente pode corrigir qualquer dado já informado, inclusive o serviço
+  escolhido por botão ("eu errei, era fabricação"). O Worker compara a triagem antes e depois da
+  mensagem e começa a resposta com "Certo, alterei o serviço para fabricação." antes da próxima
+  pergunta pendente; o Gemini não escreve essa confirmação. Correção não conta como resposta sem
+  sentido. Um dado que ficou "não informado" volta a valer quando o cliente o informa depois,
+  desde que o valor esteja na própria mensagem.
 - Quando a resposta não faz sentido para a pergunta (o Gemini indica o campo em `unclearField`),
   o bot pede esclarecimento uma vez, sem gravar a resposta. Se a resposta continuar sem sentido,
   o dado fica "não informado", não é perguntado de novo e o Worker consulta o Gemini outra vez
