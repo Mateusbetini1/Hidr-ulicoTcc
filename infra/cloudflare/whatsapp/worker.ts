@@ -22,6 +22,19 @@ const botoes = {
   adicionar: { id: 'adicionar_informacao', title: 'Adicionar informação' },
   nova: { id: 'nova_solicitacao', title: 'Nova solicitação' },
 } as const;
+// Botões da pergunta do tipo de serviço. "Reforma/Manutenção" é gravado como reforma.
+const botoesDeServico = [
+  { id: 'servico_fabricacao', title: 'Fabricação', servico: 'fabricacao' },
+  { id: 'servico_reforma', title: 'Reforma/Manutenção', servico: 'reforma' },
+  { id: 'servico_nao_sei', title: 'Não sei', servico: 'nao_sei' },
+] as const;
+const idsAceitos: string[] = [botoes.adicionar.id, botoes.nova.id, ...botoesDeServico.map((b) => b.id)];
+// Campos que o Gemini pode indicar como pergunta feita ou resposta sem sentido.
+const camposDaTriagem = ['servico', 'aplicacao', 'quantidade', 'medidas', 'problema', 'prazoDesejado'] as const;
+const nomesDosCampos: Record<(typeof camposDaTriagem)[number], string> = {
+  servico: 'tipo de serviço', aplicacao: 'aplicação ou equipamento', quantidade: 'quantidade',
+  medidas: 'medidas ou identificação', problema: 'problema', prazoDesejado: 'prazo desejado',
+};
 
 const textos = {
   reiniciada: 'Conversa reiniciada. Me conte: qual serviço você precisa para o seu cilindro hidráulico?',
@@ -34,7 +47,22 @@ const textos = {
   limiteDeComplementos: 'A equipe já tem as informações do seu pedido e vai responder por este WhatsApp.',
   novaSolicitacao: 'Certo! Vamos começar uma nova solicitação. Qual serviço você precisa para o seu cilindro hidráulico?',
   pedidoExpirado: 'Esse pedido já foi encaminhado para a equipe. Me conte o que você precisa e começamos uma nova solicitação.',
+  escolhaServico: 'Para eu encaminhar certo, escolha uma das opções abaixo.',
+  cancelada: 'Tudo bem, cancelei esta solicitação e não vou encaminhá-la à equipe. Se precisar de algo, é só mandar uma nova mensagem.',
+  pedidoCancelado: 'Tudo bem, registrei o cancelamento do seu pedido para a equipe. Se precisar de algo, é só mandar uma nova mensagem.',
+  nadaParaCancelar: 'Não há nenhuma solicitação em andamento. Se precisar de algo, é só mandar uma nova mensagem.',
 };
+
+// Pedido de cancelamento, conferido no código antes de qualquer consulta ao Gemini.
+// A frase inteira precisa ser o pedido: "para uma prensa" ou "não quero" sozinhos não cancelam.
+const pedidoDeCancelamento = new RegExp('^(?:' + [
+  '(?:(?:eu )?(?:quero|pode|vou|vamos|prefiro|preciso) )?(?:cancelar|cancela|cancelo|cancele|cancelado|cancelada|desistir|desisto|desisti|parar|pare|encerrar|encerra)' +
+    '(?: (?:o|a|meu|minha|esse|essa|este|esta|com|de|do|da))?' +
+    '(?: (?:pedido|solicitacao|atendimento|conversa|orcamento|tudo|isso|ai))?' +
+    '(?: (?:por favor|pf|pfv|obrigado|obrigada|valeu))?',
+  '(?:eu )?(?:nao|n|num) (?:quero|preciso) mais(?: (?:nada|isso|o pedido|o servico|o orcamento))?(?: (?:obrigado|obrigada|valeu))?',
+  'para', 'chega', 'esquece', 'esqueca', 'deixa pra la', 'deixa para la', 'sair', 'stop',
+].join('|') + ')$');
 
 const instrucoes = [
   'Você é o assistente de triagem comercial da WG Hidráulica, fabricante e reformadora de cilindros hidráulicos, atendendo pelo WhatsApp.',
@@ -54,6 +82,9 @@ const instrucoes = [
   'Antes de perguntar, confira o objeto triage e a conversa: nunca pergunte de novo um dado já informado e pergunte somente o próximo dado que ainda falta.',
   'Registre o prazo desejado exatamente como o cliente informar, sem questionar nem pedir confirmação; a conferência de prazos improváveis é feita depois, pelo sistema.',
   'Marque readyForReview quando houver informação suficiente para a equipe compreender a necessidade. Quando marcar readyForReview ou handoffRequested, não faça perguntas na resposta.',
+  'Em nextQuestionField, informe qual dado a sua reply pergunta: servico, aplicacao, quantidade, medidas, problema ou prazoDesejado. Use string vazia se a reply não fizer pergunta.',
+  'Ao perguntar o tipo de serviço, faça uma pergunta curta, sem listar as opções: o cliente escolhe por botões (Fabricação, Reforma/Manutenção ou Não sei).',
+  'Em unclearField, informe o dado cuja resposta, na última mensagem do cliente, não faz sentido para a pergunta feita, por exemplo "Meu quero mais" como aplicação ou "azul" como quantidade. Nesse caso, não registre essa resposta na triagem e use a reply para pedir, com educação, que o cliente esclareça. Respostas que indicam que o cliente não sabe, como "não sei", não são sem sentido: deixe o campo vazio, mantenha unclearField vazio e siga. Sem esse problema, use string vazia.',
 ];
 
 const nomesDosServicos: Record<Servico, string> = {
@@ -108,8 +139,10 @@ const responseJsonSchema = {
     },
     readyForReview: { type: 'boolean' },
     handoffRequested: { type: 'boolean' },
+    nextQuestionField: { type: 'string', enum: ['', ...camposDaTriagem] },
+    unclearField: { type: 'string', enum: ['', ...camposDaTriagem] },
   },
-  required: ['reply', 'triage', 'readyForReview', 'handoffRequested'],
+  required: ['reply', 'triage', 'readyForReview', 'handoffRequested', 'nextQuestionField', 'unclearField'],
 };
 
 interface Env {
@@ -131,6 +164,10 @@ type Conversa = { mensagens: Mensagem[]; triagem: Triagem };
 // botao: id do botão clicado (mensagem interactive/button_reply), ou '' para as demais.
 type Recebida = { de: string; mensagemId: string; tipo: string; texto: string; botao: string };
 type Etapa = 'escolha' | 'complemento' | 'limite_avisado';
+type CampoDaTriagem = (typeof camposDaTriagem)[number];
+// Controle de esclarecimentos: quantas vezes cada dado foi perguntado de novo e quais
+// dados o cliente não soube responder (não são perguntados outra vez).
+type Controle = { esclarecimentos: Partial<Record<CampoDaTriagem, number>>; semResposta: CampoDaTriagem[] };
 type Observacao = { texto: string; criada_em: number };
 type Conteudo =
   | { type: 'text'; text: { preview_url: false; body: string } }
@@ -152,10 +189,33 @@ type LinhaConversa = {
   prazo_em_confirmacao: string | null;
   pedido_id: number | null;
   etapa: Etapa | null;
+  esclarecimentos: string;
+  sem_resposta: string;
 };
 type RespostaGemini =
-  | { ok: true; resposta: string; triagem: Triagem; readyForReview: boolean; handoffRequested: boolean }
+  | {
+    ok: true; resposta: string; triagem: Triagem; readyForReview: boolean; handoffRequested: boolean;
+    perguntaSobre: CampoDaTriagem | null; semSentido: CampoDaTriagem | null;
+  }
   | { ok: false; erro: string };
+
+const ehCampo = (valor: unknown): valor is CampoDaTriagem => camposDaTriagem.includes(valor as CampoDaTriagem);
+
+function lerControle(linha: LinhaConversa | null): Controle {
+  const controle: Controle = { esclarecimentos: {}, semResposta: [] };
+  if (!linha) return controle;
+  try {
+    const e: unknown = JSON.parse(linha.esclarecimentos ?? '{}');
+    if (isObject(e)) {
+      for (const [campo, n] of Object.entries(e)) if (ehCampo(campo) && typeof n === 'number') controle.esclarecimentos[campo] = n;
+    }
+    const s: unknown = JSON.parse(linha.sem_resposta ?? '[]');
+    if (Array.isArray(s)) controle.semResposta = s.filter(ehCampo);
+  } catch {
+    // Controle ilegível recomeça vazio.
+  }
+  return controle;
+}
 
 const triagemVazia = (): Triagem => ({
   servico: 'nao_sei', aplicacao: '', quantidade: '', medidas: '', problema: '', prazoDesejado: '',
@@ -235,7 +295,7 @@ function extrair(aviso: unknown, env: Env) {
           mensagem.interactive.type === 'button_reply' && isObject(mensagem.interactive.button_reply)
           ? mensagem.interactive.button_reply.id
           : null;
-        const botao = resposta === botoes.adicionar.id || resposta === botoes.nova.id ? resposta : '';
+        const botao = typeof resposta === 'string' && idsAceitos.includes(resposta) ? resposta : '';
         recebidas.push({ de, mensagemId: mensagem.id, tipo: String(mensagem.type ?? ''), texto, botao });
       }
 
@@ -391,9 +451,15 @@ function lerJson(texto: string): unknown {
   }
 }
 
-async function consultarGemini(env: Env, mensagens: Mensagem[], triagem: Triagem): Promise<RespostaGemini> {
+async function consultarGemini(
+  env: Env, mensagens: Mensagem[], triagem: Triagem, semResposta: CampoDaTriagem[] = [],
+): Promise<RespostaGemini> {
+  const naoInformados = semResposta.length
+    ? ['O cliente não soube ou não conseguiu informar: ' + semResposta.map((c) => nomesDosCampos[c]).join(', ') +
+      '. Considere esses dados como não informados e não pergunte por eles de novo.']
+    : [];
   const pedido = {
-    systemInstruction: { parts: [{ text: [...instrucoes, 'Estado atual validado: ' + JSON.stringify(triagem)].join(' ') }] },
+    systemInstruction: { parts: [{ text: [...instrucoes, ...naoInformados, 'Estado atual validado: ' + JSON.stringify(triagem)].join(' ') }] },
     contents: mensagens.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
     generationConfig: { temperature: 0.2, maxOutputTokens: 1024, responseMimeType: 'application/json', responseJsonSchema },
   };
@@ -454,8 +520,11 @@ async function chamarGemini(env: Env, pedido: unknown): Promise<RespostaGemini> 
       // Campo longo é cortado no limite em vez de descartar a resposta e o dado informado.
       nova[campo] = valorLivre(valor).slice(0, campo === 'quantidade' ? 80 : 250).trim();
     }
+    // Os dois campos de controle são opcionais na leitura: valor ausente ou inválido vale como vazio.
     return {
       ok: true,
+      perguntaSobre: ehCampo(resultado.nextQuestionField) ? resultado.nextQuestionField : null,
+      semSentido: ehCampo(resultado.unclearField) ? resultado.unclearField : null,
       resposta: resultado.reply.trim(),
       triagem: nova,
       readyForReview: resultado.readyForReview,
@@ -504,26 +573,67 @@ async function registrarMensagem(db: D1Database, id: string) {
 async function salvar(
   db: D1Database, numero: string, versao: number | null, conversa: Conversa,
   sinais: { readyForReview: boolean; handoffRequested: boolean }, encerradaEm: number | null,
-  prazoEmConfirmacao: string | null, agora: number,
+  prazoEmConfirmacao: string | null, controle: Controle, agora: number,
 ) {
   const valores = [
     JSON.stringify(conversa.mensagens), JSON.stringify(conversa.triagem),
-    sinais.readyForReview ? 1 : 0, sinais.handoffRequested ? 1 : 0, encerradaEm, prazoEmConfirmacao, agora,
+    sinais.readyForReview ? 1 : 0, sinais.handoffRequested ? 1 : 0, encerradaEm, prazoEmConfirmacao,
+    JSON.stringify(controle.esclarecimentos), JSON.stringify(controle.semResposta), agora,
   ];
   // Só grava se ninguém alterou a conversa desde a leitura.
   const resultado = versao === null
     ? await db.prepare(
       'insert into conversas (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em, ' +
-      'prazo_em_confirmacao, atualizada_em, versao) values (?, ?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
+      'prazo_em_confirmacao, esclarecimentos, sem_resposta, atualizada_em, versao) ' +
+      'values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
     ).bind(numero, ...valores).run()
     : await db.prepare(
       // Triagem ativa não pertence a nenhum pedido; o vínculo é criado no encerramento.
       'update conversas set mensagens = ?, triagem = ?, pronta_para_revisao = ?, pediu_atendente = ?, ' +
-      'encerrada_em = ?, prazo_em_confirmacao = ?, atualizada_em = ?, pedido_id = null, etapa = null, ' +
-      'versao = versao + 1 where numero = ? and versao = ?',
+      'encerrada_em = ?, prazo_em_confirmacao = ?, esclarecimentos = ?, sem_resposta = ?, atualizada_em = ?, ' +
+      'pedido_id = null, etapa = null, versao = versao + 1 where numero = ? and versao = ?',
     ).bind(...valores, numero, versao).run();
   return resultado.meta.changes === 1;
 }
+
+// Cancelamento pedido pelo cliente: nenhum pedido é criado, a conversa é apagada e o contato
+// não entra em silêncio. Se o pedido já tinha sido encerrado, ele fica marcado como cancelado.
+async function cancelar(recebida: Recebida, linha: LinhaConversa | null, env: Env, agora: number): Promise<'ok' | 'conflito'> {
+  const contato = mascarar(recebida.de);
+  if (!linha) {
+    await enviar(env, recebida.de, textos.nadaParaCancelar);
+    return 'ok';
+  }
+  const emSilencio = linha.encerrada_em !== null && agora - linha.encerrada_em < dia;
+  const ativa = linha.encerrada_em === null && agora - linha.atualizada_em <= dia;
+  // Pedido encerrado (no silêncio ou já expirado) continua salvo; só a conversa é apagada.
+  const pedidoId = linha.encerrada_em !== null ? linha.pedido_id ?? await garantirPedido(env.DB, recebida.de) : null;
+  const apagada = await env.DB.prepare('delete from conversas where numero = ? and versao = ?').bind(recebida.de, linha.versao).run();
+  if (apagada.meta.changes !== 1) return 'conflito';
+  if (emSilencio && pedidoId !== null) {
+    await env.DB.prepare('update pedidos set cancelado_em = ? where id = ? and cancelado_em is null').bind(agora, pedidoId).run();
+    console.info('whatsapp_pedido_cancelado', { contato });
+    await enviar(env, recebida.de, textos.pedidoCancelado);
+  } else if (ativa) {
+    console.info('whatsapp_solicitacao_cancelada', { contato });
+    await enviar(env, recebida.de, textos.cancelada);
+  } else {
+    await enviar(env, recebida.de, textos.nadaParaCancelar);
+  }
+  return 'ok';
+}
+
+// Pergunta do tipo de serviço com botões de resposta. Nenhum texto passa de 1.024 caracteres.
+const perguntaDoServico = (texto: string): Conteudo => ({
+  type: 'interactive',
+  interactive: {
+    type: 'button',
+    body: { text: texto.slice(0, 1024) },
+    action: { buttons: botoesDeServico.map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title } })) },
+  },
+});
+// O histórico guarda as opções, para o Gemini saber o que foi oferecido.
+const textoDaPerguntaDoServico = (texto: string) => `${texto} (opções: ${botoesDeServico.map((b) => b.title).join(', ')})`;
 
 // Copia a conversa encerrada para pedidos e liga a conversa ao pedido. Só uma execução vence:
 // a cópia exige que a conversa ainda não tenha pedido.
@@ -559,8 +669,8 @@ async function mudarEtapa(db: D1Database, numero: string, versao: number, etapa:
 async function recomecar(db: D1Database, numero: string, versao: number, agora: number) {
   const r = await db.prepare(
     "update conversas set mensagens = '[]', triagem = ?, pronta_para_revisao = 0, pediu_atendente = 0, " +
-    'encerrada_em = null, prazo_em_confirmacao = null, pedido_id = null, etapa = null, atualizada_em = ?, ' +
-    'versao = versao + 1 where numero = ? and versao = ?',
+    "encerrada_em = null, prazo_em_confirmacao = null, pedido_id = null, etapa = null, esclarecimentos = '{}', " +
+    "sem_resposta = '[]', atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?",
   ).bind(JSON.stringify(triagemVazia()), agora, numero, versao).run();
   return r.meta.changes === 1;
 }
@@ -583,6 +693,9 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
   const observacoes = await lerObservacoes(db, pedidoId);
   const noLimite = observacoes.length >= limiteDeComplementos;
 
+  // Botão de serviço de uma pergunta antiga: o pedido já foi encerrado, então vale como contato comum.
+  const cliqueDeServico = recebida.botao.startsWith('servico_');
+
   if (recebida.botao === botoes.adicionar.id) {
     if (noLimite) {
       if (!(await mudarEtapa(db, recebida.de, linha.versao, 'limite_avisado'))) return 'conflito';
@@ -595,7 +708,7 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
   }
 
   // Depois do menu, texto digitado em vez do clique também é informação adicional.
-  if ((linha.etapa === 'escolha' || linha.etapa === 'complemento') && !noLimite) {
+  if ((linha.etapa === 'escolha' || linha.etapa === 'complemento') && !noLimite && !cliqueDeServico) {
     if (!recebida.texto) {
       await enviar(env, recebida.de, textos.somenteTexto);
       return 'ok';
@@ -631,11 +744,15 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   const agora = Date.now();
   const linha = await env.DB
     .prepare(
-      'select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao, pedido_id, etapa ' +
-      'from conversas where numero = ?',
+      'select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao, pedido_id, etapa, ' +
+      'esclarecimentos, sem_resposta from conversas where numero = ?',
     )
     .bind(recebida.de)
     .first<LinhaConversa>();
+  const contato = mascarar(recebida.de);
+
+  // Cancelamento é conferido no código, antes do silêncio e do Gemini.
+  if (pedidoDeCancelamento.test(normalizar(recebida.texto))) return cancelar(recebida, linha, env, agora);
 
   if (linha && linha.encerrada_em !== null && agora - linha.encerrada_em < dia) {
     return atenderAposEncerramento(recebida, linha, env, agora);
@@ -644,10 +761,11 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   // O pedido encerrado continua salvo em pedidos.
   const ativa = linha && linha.encerrada_em === null && agora - linha.atualizada_em <= dia ? linha : null;
   const anterior = ativa ? lerConversa(ativa) : { mensagens: [], triagem: triagemVazia() };
+  const controle = lerControle(ativa);
   if (linha?.encerrada_em != null) await garantirPedido(env.DB, recebida.de);
 
   // Botão de um menu antigo, depois das 24 horas ou de uma nova solicitação.
-  if (recebida.botao) {
+  if (recebida.botao === botoes.adicionar.id || recebida.botao === botoes.nova.id) {
     await enviar(env, recebida.de, recebida.botao === botoes.nova.id ? textos.novaSolicitacao : textos.pedidoExpirado);
     return 'ok';
   }
@@ -661,69 +779,133 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
     await enviar(env, recebida.de, textos.reiniciada);
     return 'ok';
   }
-  if (!recebida.texto) {
+
+  // Clique em um botão de serviço: o valor escolhido é gravado pelo código, não pelo Gemini.
+  const escolhido = botoesDeServico.find((b) => b.id === recebida.botao);
+  const textoDoCliente = escolhido ? escolhido.title : recebida.texto;
+  if (!textoDoCliente) {
     await enviar(env, recebida.de, textos.somenteTexto);
     return 'ok';
   }
+  let triagemBase: Triagem = { ...anterior.triagem, ...(escolhido ? { servico: escolhido.servico } : {}) };
+  if (escolhido?.servico === 'nao_sei' && !controle.semResposta.includes('servico')) controle.semResposta.push('servico');
 
   // Se a mensagem anterior do cliente ficou sem resposta (falha do Gemini), as duas seguem juntas.
   const ultima = anterior.mensagens.at(-1);
   const mensagens = aparar(ultima?.role === 'user'
-    ? [...anterior.mensagens.slice(0, -1), { role: 'user', content: `${ultima.content}\n${recebida.texto}`.slice(-2000) }]
-    : [...anterior.mensagens, { role: 'user', content: recebida.texto }]);
-  const gemini = await consultarGemini(env, mensagens, anterior.triagem);
-  if (!gemini.ok) {
-    console.warn('whatsapp_gemini_falhou', { motivo: gemini.erro, contato: mascarar(recebida.de) });
-    // Guarda o que o cliente escreveu para a próxima consulta não perder o dado informado.
-    const guardado = await salvar(
-      env.DB, recebida.de, linha ? linha.versao : null, { mensagens, triagem: anterior.triagem },
-      { readyForReview: false, handoffRequested: false }, null, ativa?.prazo_em_confirmacao ?? null, agora,
-    );
-    if (!guardado) return 'conflito';
-    await enviar(env, recebida.de, textos.falha);
-    return 'ok';
+    ? [...anterior.mensagens.slice(0, -1), { role: 'user', content: `${ultima.content}\n${textoDoCliente}`.slice(-2000) }]
+    : [...anterior.mensagens, { role: 'user', content: textoDoCliente }]);
+
+  // Até duas consultas: a segunda só acontece quando um dado passa a "não informado"
+  // (resposta sem sentido repetida, ou serviço vago depois dos botões reenviados).
+  let enviada = '';
+  let conteudo: Conteudo | null = null;
+  let encerradaEm: number | null = null;
+  let confirmandoPrazo = false;
+  let prazoEmConfirmacao = ativa?.prazo_em_confirmacao ?? null;
+  let resultado: Extract<RespostaGemini, { ok: true }> | null = null;
+  for (let passo = 0; passo < 2 && !resultado; passo++) {
+    const gemini = await consultarGemini(env, mensagens, triagemBase, controle.semResposta);
+    if (!gemini.ok) {
+      console.warn('whatsapp_gemini_falhou', { motivo: gemini.erro, contato });
+      // Guarda o que o cliente escreveu para a próxima consulta não perder o dado informado.
+      const guardado = await salvar(
+        env.DB, recebida.de, linha ? linha.versao : null, { mensagens, triagem: triagemBase },
+        { readyForReview: false, handoffRequested: false }, null, prazoEmConfirmacao, controle, agora,
+      );
+      if (!guardado) return 'conflito';
+      await enviar(env, recebida.de, textos.falha);
+      return 'ok';
+    }
+    // O código decide o serviço escolhido por botão e os dados sem resposta.
+    if (escolhido) gemini.triagem.servico = escolhido.servico;
+    for (const campo of controle.semResposta) if (campo !== 'servico') gemini.triagem[campo] = '';
+
+    if (gemini.handoffRequested || gemini.readyForReview) {
+      resultado = gemini;
+      break;
+    }
+
+    const semSentido = gemini.semSentido && !controle.semResposta.includes(gemini.semSentido) ? gemini.semSentido : null;
+    // Depois que os botões aparecem, o serviço continua pendente até ser escolhido, mesmo que o
+    // Gemini passe para outra pergunta (por exemplo, quando o cliente responde só "não").
+    const perguntaServico = gemini.triagem.servico === 'nao_sei' && !controle.semResposta.includes('servico') &&
+      (gemini.perguntaSobre === 'servico' || semSentido === 'servico' || (controle.esclarecimentos.servico ?? 0) >= 1);
+
+    if (perguntaServico) {
+      // Botões na pergunta do serviço; se a resposta continuar vaga, reenvia uma única vez.
+      const enviados = controle.esclarecimentos.servico ?? 0;
+      if (enviados < 2) {
+        const texto = enviados === 0 ? gemini.resposta : textos.escolhaServico;
+        conteudo = perguntaDoServico(texto);
+        enviada = textoDaPerguntaDoServico(texto);
+        controle.esclarecimentos.servico = enviados + 1;
+        console.info('whatsapp_botoes_de_servico', { contato, vez: enviados + 1 });
+        resultado = gemini;
+        break;
+      }
+      controle.semResposta.push('servico');
+    } else if (semSentido && semSentido !== 'servico') {
+      // Resposta sem sentido: pede esclarecimento uma vez; na segunda, vale como "não informado".
+      if (!controle.esclarecimentos[semSentido]) {
+        controle.esclarecimentos[semSentido] = 1;
+        gemini.triagem[semSentido] = triagemBase[semSentido];
+        console.info('whatsapp_esclarecimento_pedido', { contato, campo: semSentido });
+        resultado = gemini;
+        break;
+      }
+      controle.semResposta.push(semSentido);
+      gemini.triagem[semSentido] = '';
+    } else {
+      resultado = gemini;
+      break;
+    }
+    console.info('whatsapp_campo_sem_resposta', { contato, campo: controle.semResposta.at(-1) });
+    triagemBase = gemini.triagem;
+    if (passo === 1) resultado = gemini;
   }
+  if (!resultado) return 'conflito';
 
   // No encerramento, a mensagem enviada é sempre o texto fixo com o resumo.
   // Um prazo improvável é confirmado no máximo uma vez por conversa, para não entrar em loop
   // se o Gemini reescrever o prazo confirmado. Depois disso, a equipe revisa o prazo no resumo.
-  const corrigida = semPedidoDeRespeito(gemini.resposta, recebida.texto);
-  if (corrigida !== null) console.info('whatsapp_pedido_de_respeito_removido', { contato: mascarar(recebida.de) });
-  let enviada = corrigida ?? gemini.resposta;
-  let encerradaEm: number | null = null;
-  let confirmandoPrazo = false;
-  let prazoEmConfirmacao = ativa?.prazo_em_confirmacao ?? null;
-  const prazo = gemini.triagem.prazoDesejado;
-  if (gemini.handoffRequested) {
-    enviada = mensagemDeEncerramento(gemini.triagem, true);
+  if (!conteudo) {
+    const corrigida = semPedidoDeRespeito(resultado.resposta, textoDoCliente);
+    if (corrigida !== null) console.info('whatsapp_pedido_de_respeito_removido', { contato });
+    enviada = corrigida ?? resultado.resposta;
+  }
+  const prazo = resultado.triagem.prazoDesejado;
+  if (resultado.handoffRequested) {
+    enviada = mensagemDeEncerramento(resultado.triagem, true);
     encerradaEm = agora;
-  } else if (gemini.readyForReview) {
+  } else if (resultado.readyForReview) {
     if (prazoImprovavel(prazo, agora) && prazoEmConfirmacao === null) {
       enviada = mensagemDeConfirmacaoDoPrazo(prazo);
       prazoEmConfirmacao = prazo;
       confirmandoPrazo = true;
     } else {
-      enviada = mensagemDeEncerramento(gemini.triagem, false);
+      enviada = mensagemDeEncerramento(resultado.triagem, false);
       encerradaEm = agora;
     }
   }
+  if (encerradaEm !== null || confirmandoPrazo) conteudo = null;
 
   const salvo = await salvar(
     env.DB, recebida.de, linha ? linha.versao : null,
-    { mensagens: [...mensagens, { role: 'assistant', content: enviada }], triagem: gemini.triagem },
-    { readyForReview: encerradaEm !== null && gemini.readyForReview, handoffRequested: gemini.handoffRequested },
-    encerradaEm, prazoEmConfirmacao, agora,
+    { mensagens: [...mensagens, { role: 'assistant', content: enviada }], triagem: resultado.triagem },
+    { readyForReview: encerradaEm !== null && resultado.readyForReview, handoffRequested: resultado.handoffRequested },
+    encerradaEm, prazoEmConfirmacao, controle, agora,
   );
   if (!salvo) return 'conflito';
   if (encerradaEm !== null) {
     await garantirPedido(env.DB, recebida.de);
     console.info('whatsapp_triagem_encerrada', {
-      contato: mascarar(recebida.de), prontaParaRevisao: gemini.readyForReview, pediuAtendente: gemini.handoffRequested,
+      contato, prontaParaRevisao: resultado.readyForReview, pediuAtendente: resultado.handoffRequested,
     });
   } else if (confirmandoPrazo) {
-    console.info('whatsapp_prazo_em_confirmacao', { contato: mascarar(recebida.de) });
+    console.info('whatsapp_prazo_em_confirmacao', { contato });
   }
-  await enviar(env, recebida.de, enviada);
+  await (conteudo ? enviarConteudo(env, recebida.de, conteudo) : enviar(env, recebida.de, enviada));
   return 'ok';
 }
 
