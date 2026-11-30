@@ -77,6 +77,7 @@ const instrucoes = [
   'Respostas curtas ou negativas, como "não", "nao", "n", "sei lá", "n sei", "não sei" ou "porque", não são ofensa nem provocação: entenda que o cliente não sabe ou não quer informar, nunca peça respeito por causa delas e siga para o próximo dado.',
   'Não peça telefone, e-mail ou outros dados pessoais; o número do WhatsApp já identifica o contato.',
   'Preserve no objeto triage as informações já coletadas, atualizando somente quando o cliente corrigir ou complementar.',
+  'Se o cliente corrigir um dado já informado, inclusive o tipo de serviço escolhido por botão (por exemplo "eu errei, era fabricação"), atualize esse campo na triagem e siga com a próxima pergunta pendente. Correção não é resposta sem sentido: mantenha unclearField vazio. Não escreva a confirmação da alteração na reply; o sistema confirma.',
   'Nos campos aplicacao, quantidade, medidas, problema e prazoDesejado, registre só o dado que o cliente informou, com as palavras dele. O valor nao_sei existe somente para o campo servico.',
   'Sempre que o cliente disser, de qualquer forma, que não sabe, não lembra ou não tem a informação (por exemplo "não sei", "nem ideia", "num sei", "não faço ideia", "sei lá", "não tenho isso", inclusive com erros de digitação como "na ofaco ideia"), deixe o campo correspondente como string vazia. Nunca copie essa frase para o campo.',
   'Antes de perguntar, confira o objeto triage e a conversa: nunca pergunte de novo um dado já informado e pergunte somente o próximo dado que ainda falta.',
@@ -623,6 +624,41 @@ async function cancelar(recebida: Recebida, linha: LinhaConversa | null, env: En
   return 'ok';
 }
 
+// Correções: um dado que já tinha valor e recebeu outro valor nesta mensagem.
+function camposCorrigidos(antes: Triagem, depois: Triagem): CampoDaTriagem[] {
+  const corrigidos: CampoDaTriagem[] = [];
+  if (antes.servico !== 'nao_sei' && depois.servico !== 'nao_sei' && antes.servico !== depois.servico) corrigidos.push('servico');
+  for (const campo of camposTexto) {
+    if (antes[campo] && depois[campo] && normalizar(antes[campo]) !== normalizar(depois[campo])) corrigidos.push(campo);
+  }
+  return corrigidos;
+}
+
+const artigos: Record<CampoDaTriagem, string> = {
+  servico: 'o serviço', aplicacao: 'a aplicação', quantidade: 'a quantidade',
+  medidas: 'as medidas', problema: 'o problema', prazoDesejado: 'o prazo desejado',
+};
+
+// "Certo, alterei o serviço para fabricação e a quantidade para 3."
+function confirmacaoDeCorrecao(campos: CampoDaTriagem[], triagem: Triagem) {
+  const partes = campos.map((c) => `${artigos[c]} para ${c === 'servico' ? nomesDosServicos[triagem.servico].toLowerCase() : limparValor(triagem[c])}`);
+  const lista = partes.length > 1 ? `${partes.slice(0, -1).join(', ')} e ${partes.at(-1)}` : partes[0];
+  return `Certo, alterei ${lista}.`;
+}
+
+// Tira da reply do Gemini uma confirmação própria, para não repetir a do sistema.
+const semConfirmacaoDoGemini = (resposta: string) => resposta.split(/(?<=[.!?])\s+/)
+  .filter((frase) => !/\b(alterei|alterado|alterada|corrigi|corrigido|corrigida|atualizei|atualizado|atualizada|anotei a corre)/i.test(frase))
+  .join(' ').trim();
+
+// Um dado "não informado" só volta a ter valor se o valor estiver na própria mensagem do cliente.
+function informadoNaMensagem(valor: string, mensagem: string) {
+  const palavras = normalizar(valor).split(' ').filter(Boolean);
+  const texto = ` ${normalizar(mensagem)} `;
+  const presentes = palavras.filter((p) => texto.includes(` ${p} `)).length;
+  return palavras.length > 0 && presentes >= Math.ceil(palavras.length / 2);
+}
+
 // Pergunta do tipo de serviço com botões de resposta. Nenhum texto passa de 1.024 caracteres.
 const perguntaDoServico = (texto: string): Conteudo => ({
   type: 'interactive',
@@ -799,11 +835,14 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   // Até duas consultas: a segunda só acontece quando um dado passa a "não informado"
   // (resposta sem sentido repetida, ou serviço vago depois dos botões reenviados).
   let enviada = '';
-  let conteudo: Conteudo | null = null;
+  // Texto da pergunta do serviço quando ela vai com botões.
+  let textoDosBotoes: string | null = null;
   let encerradaEm: number | null = null;
   let confirmandoPrazo = false;
   let prazoEmConfirmacao = ativa?.prazo_em_confirmacao ?? null;
   let resultado: Extract<RespostaGemini, { ok: true }> | null = null;
+  // Dados que viraram "não informado" nesta mensagem não podem voltar a ter valor nela.
+  const marcadosAgora = new Set<CampoDaTriagem>();
   for (let passo = 0; passo < 2 && !resultado; passo++) {
     const gemini = await consultarGemini(env, mensagens, triagemBase, controle.semResposta);
     if (!gemini.ok) {
@@ -817,16 +856,26 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
       await enviar(env, recebida.de, textos.falha);
       return 'ok';
     }
-    // O código decide o serviço escolhido por botão e os dados sem resposta.
+    // O código decide o serviço escolhido por botão e os dados sem resposta. Um dado "não informado"
+    // volta a valer quando o cliente o informa nesta mensagem; caso contrário, continua vazio.
     if (escolhido) gemini.triagem.servico = escolhido.servico;
-    for (const campo of controle.semResposta) if (campo !== 'servico') gemini.triagem[campo] = '';
+    for (const campo of [...controle.semResposta]) {
+      const informado = marcadosAgora.has(campo) ? false : campo === 'servico'
+        ? gemini.triagem.servico !== 'nao_sei' && escolhido?.servico !== 'nao_sei'
+        : Boolean(gemini.triagem[campo]) && informadoNaMensagem(gemini.triagem[campo], textoDoCliente);
+      if (informado) controle.semResposta = controle.semResposta.filter((c) => c !== campo);
+      else if (campo !== 'servico') gemini.triagem[campo] = '';
+    }
+    const corrigidos = camposCorrigidos(anterior.triagem, gemini.triagem);
 
     if (gemini.handoffRequested || gemini.readyForReview) {
       resultado = gemini;
       break;
     }
 
-    const semSentido = gemini.semSentido && !controle.semResposta.includes(gemini.semSentido) ? gemini.semSentido : null;
+    // Correção não conta como resposta sem sentido.
+    const semSentido = gemini.semSentido && !controle.semResposta.includes(gemini.semSentido) &&
+      !corrigidos.includes(gemini.semSentido) ? gemini.semSentido : null;
     // Depois que os botões aparecem, o serviço continua pendente até ser escolhido, mesmo que o
     // Gemini passe para outra pergunta (por exemplo, quando o cliente responde só "não").
     const perguntaServico = gemini.triagem.servico === 'nao_sei' && !controle.semResposta.includes('servico') &&
@@ -836,15 +885,14 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
       // Botões na pergunta do serviço; se a resposta continuar vaga, reenvia uma única vez.
       const enviados = controle.esclarecimentos.servico ?? 0;
       if (enviados < 2) {
-        const texto = enviados === 0 ? gemini.resposta : textos.escolhaServico;
-        conteudo = perguntaDoServico(texto);
-        enviada = textoDaPerguntaDoServico(texto);
+        textoDosBotoes = enviados === 0 ? gemini.resposta : textos.escolhaServico;
         controle.esclarecimentos.servico = enviados + 1;
         console.info('whatsapp_botoes_de_servico', { contato, vez: enviados + 1 });
         resultado = gemini;
         break;
       }
       controle.semResposta.push('servico');
+      marcadosAgora.add('servico');
     } else if (semSentido && semSentido !== 'servico') {
       // Resposta sem sentido: pede esclarecimento uma vez; na segunda, vale como "não informado".
       if (!controle.esclarecimentos[semSentido]) {
@@ -855,6 +903,7 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
         break;
       }
       controle.semResposta.push(semSentido);
+      marcadosAgora.add(semSentido);
       gemini.triagem[semSentido] = '';
     } else {
       resultado = gemini;
@@ -869,10 +918,16 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   // No encerramento, a mensagem enviada é sempre o texto fixo com o resumo.
   // Um prazo improvável é confirmado no máximo uma vez por conversa, para não entrar em loop
   // se o Gemini reescrever o prazo confirmado. Depois disso, a equipe revisa o prazo no resumo.
-  if (!conteudo) {
+  const corrigidos = camposCorrigidos(anterior.triagem, resultado.triagem);
+  const confirmacao = corrigidos.length ? confirmacaoDeCorrecao(corrigidos, resultado.triagem) : '';
+  if (corrigidos.length) console.info('whatsapp_dado_corrigido', { contato, campos: corrigidos });
+  if (textoDosBotoes === null) {
     const corrigida = semPedidoDeRespeito(resultado.resposta, textoDoCliente);
     if (corrigida !== null) console.info('whatsapp_pedido_de_respeito_removido', { contato });
     enviada = corrigida ?? resultado.resposta;
+    if (confirmacao) enviada = `${confirmacao} ${semConfirmacaoDoGemini(enviada)}`.trim();
+  } else if (confirmacao) {
+    textoDosBotoes = `${confirmacao} ${textoDosBotoes}`;
   }
   const prazo = resultado.triagem.prazoDesejado;
   if (resultado.handoffRequested) {
@@ -888,7 +943,12 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
       encerradaEm = agora;
     }
   }
-  if (encerradaEm !== null || confirmandoPrazo) conteudo = null;
+  // No encerramento e na confirmação do prazo, a correção é confirmada antes do texto fixo.
+  if ((encerradaEm !== null || confirmandoPrazo) && confirmacao) enviada = `${confirmacao}\n\n${enviada}`;
+  const conteudo = textoDosBotoes !== null && encerradaEm === null && !confirmandoPrazo
+    ? perguntaDoServico(textoDosBotoes)
+    : null;
+  if (conteudo && textoDosBotoes !== null) enviada = textoDaPerguntaDoServico(textoDosBotoes);
 
   const salvo = await salvar(
     env.DB, recebida.de, linha ? linha.versao : null,

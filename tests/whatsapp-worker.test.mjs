@@ -906,6 +906,100 @@ test('botão de serviço de uma pergunta antiga, durante o silêncio, recebe o m
   assert.equal(env.DB.linhas('observacoes_pedido').length, 0);
 });
 
+// Correção de dados já informados.
+test('correção do serviço escolhido por botão é aplicada e confirmada, sem contar como resposta sem sentido', async (t) => {
+  const env = ambiente();
+  const respostas = [
+    comServico('Qual serviço você precisa?'),
+    respostaGemini('Qual é a aplicação ou equipamento?', { triage: triagem({ servico: 'nao_sei' }), nextQuestionField: 'aplicacao' }),
+    // O caso do teste: o Gemini aplica a correção, mas repete a pergunta sem confirmar (e ainda marca unclearField).
+    respostaGemini('Qual é a aplicação ou equipamento?', { triage: triagem({ servico: 'fabricacao' }), nextQuestionField: 'aplicacao', unclearField: 'servico' }),
+  ];
+  const { chamadas, logs } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'oi');
+  await clicar(env, 'wamid.2', 'servico_reforma');
+  await enviarMensagem(env, 'wamid.3', 'eu errei podemos voltar era fabricacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo, alterei o serviço para fabricação. Qual é a aplicação ou equipamento?');
+  assert.equal(chamadas.enviadas.at(-1).tipo, 'text');
+  const [conversa] = env.DB.linhas('conversas');
+  assert.equal(JSON.parse(conversa.triagem).servico, 'fabricacao');
+  assert.deepEqual(JSON.parse(conversa.esclarecimentos), { servico: 1 }, 'a correção não gera esclarecimento nem reenvio de botões');
+  assert.ok(logs.info.some(([evento, d]) => evento === 'whatsapp_dado_corrigido' && d.campos.includes('servico')));
+  assert.match(chamadas.gemini[2].systemInstruction.parts[0].text, /Se o cliente corrigir um dado já informado, inclusive o tipo de serviço escolhido por botão/);
+});
+
+test('trocar o serviço clicando em outro botão também é confirmado', async (t) => {
+  const env = ambiente();
+  const respostas = [
+    comServico('Qual serviço você precisa?'),
+    respostaGemini('Qual é a aplicação?', { triage: triagem({ servico: 'nao_sei' }), nextQuestionField: 'aplicacao' }),
+    respostaGemini('Qual é a aplicação?', { triage: triagem({ servico: 'nao_sei' }), nextQuestionField: 'aplicacao' }),
+  ];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'oi');
+  await clicar(env, 'wamid.2', 'servico_reforma');
+  await clicar(env, 'wamid.3', 'servico_fabricacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo, alterei o serviço para fabricação. Qual é a aplicação?');
+});
+
+test('correção da quantidade é confirmada e a triagem segue com a próxima pergunta pendente', async (t) => {
+  const env = ambiente();
+  const respostas = [
+    respostaGemini('Quais são as medidas?', { triage: triagem({ quantidade: '2' }), nextQuestionField: 'medidas' }),
+    // A confirmação própria do Gemini é removida para não repetir a do sistema.
+    respostaGemini('Corrigido para 3 cilindros. Quais são as medidas?', { triage: triagem({ quantidade: '3' }), nextQuestionField: 'medidas' }),
+  ];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'São 2 cilindros');
+  await enviarMensagem(env, 'wamid.2', 'na verdade são 3');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo, alterei a quantidade para 3. Quais são as medidas?');
+  assert.equal(JSON.parse(env.DB.linhas('conversas')[0].triagem).quantidade, '3');
+});
+
+test('correção do prazo é confirmada, inclusive junto com o encerramento', async (t) => {
+  const env = ambiente();
+  const comPrazo = (prazoDesejado, extra = {}) => respostaGemini('Qual é o problema?', { triage: triagem({ aplicacao: 'Prensa', prazoDesejado }), nextQuestionField: 'problema', ...extra });
+  const respostas = [comPrazo('15 dias'), comPrazo('20 dias'), comPrazo('10 dias', { readyForReview: true, triage: triagem({ aplicacao: 'Prensa', problema: 'Vazamento', prazoDesejado: '10 dias' }) })];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'Preciso em 15 dias');
+  await enviarMensagem(env, 'wamid.2', 'ops, são 20 dias');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo, alterei o prazo desejado para 20 dias. Qual é o problema?');
+  await enviarMensagem(env, 'wamid.3', 'Vazamento, e o prazo é 10 dias');
+  const final = chamadas.enviadas.at(-1).texto;
+  assert.match(final, /^Certo, alterei o prazo desejado para 10 dias\.\n\nObrigado! Já tenho as informações/);
+  assert.match(final, /• Prazo desejado: 10 dias/);
+  assert.notEqual(env.DB.linhas('conversas')[0].encerrada_em, null);
+});
+
+test('várias correções na mesma mensagem são confirmadas juntas', async (t) => {
+  const env = ambiente();
+  const respostas = [
+    respostaGemini('Qual é o problema?', { triage: triagem({ servico: 'reforma', quantidade: '2', prazoDesejado: '15 dias' }), nextQuestionField: 'problema' }),
+    respostaGemini('Qual é o problema?', { triage: triagem({ servico: 'fabricacao', quantidade: '4', prazoDesejado: '15 dias' }), nextQuestionField: 'problema' }),
+  ];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'Reforma de 2, em 15 dias');
+  await enviarMensagem(env, 'wamid.2', 'errei: é fabricação de 4');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo, alterei o serviço para fabricação e a quantidade para 4. Qual é o problema?');
+});
+
+test('dado "não informado" volta a valer quando o cliente o informa depois, mas só com valor da própria mensagem', async (t) => {
+  const env = ambiente();
+  await env.DB.prepare("insert into conversas (numero, mensagens, triagem, sem_resposta, esclarecimentos, atualizada_em) values (?, '[]', ?, ?, ?, ?)")
+    .bind(numero, JSON.stringify(triagem()), JSON.stringify(['quantidade', 'aplicacao']), JSON.stringify({ quantidade: 1, aplicacao: 1 }), Date.now()).run();
+  const respostas = [
+    // A quantidade está na mensagem; a aplicação "blá blá" vem do histórico e não pode voltar.
+    respostaGemini('Quais são as medidas?', { triage: triagem({ quantidade: '3', aplicacao: 'blá blá' }), nextQuestionField: 'medidas' }),
+  ];
+  const { chamadas } = simularRede(t, { gemini: () => respostas.shift() });
+  await enviarMensagem(env, 'wamid.1', 'lembrei, são 3 cilindros');
+  const [conversa] = env.DB.linhas('conversas');
+  assert.equal(JSON.parse(conversa.triagem).quantidade, '3');
+  assert.equal(JSON.parse(conversa.triagem).aplicacao, '');
+  assert.deepEqual(JSON.parse(conversa.sem_resposta), ['aplicacao']);
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Quais são as medidas?', 'preencher um dado vazio não é correção');
+});
+
 test('conversa parada por mais de 24 horas recomeça sem o histórico anterior', async (t) => {
   const env = ambiente();
   let agora = Date.UTC(2026, 10, 28, 12);
