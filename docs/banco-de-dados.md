@@ -63,6 +63,7 @@ erDiagram
 - `historico_status`: trilha das alterações realizadas durante o atendimento.
 - `atividades_comerciais`: observações e eventos registrados pela equipe, com data e responsável.
 - `private.painel_config`: guarda somente o hash da chave usada pelas funções administrativas.
+- `private.whatsapp_integracao_config`: guarda somente o hash do segredo do Worker do WhatsApp.
 - `orcamentos`: condições comerciais usadas na geração da proposta em PDF.
 
 ## Status comerciais
@@ -82,6 +83,8 @@ O Row Level Security (RLS) está habilitado nas tabelas públicas. A chave publi
 
 A gravação pública ocorre somente pela função `criar_solicitacao_publica`, que aceita os dados necessários e aplica as regras do processo em uma única transação.
 
+O chatbot do WhatsApp usa funções próprias (`criar_solicitacao_whatsapp`, `registrar_observacao_whatsapp` e `cancelar_solicitacao_whatsapp`), protegidas por um segredo diferente do segredo do site. Cada chamada leva a referência do pedido no D1 do Worker (`referencia_externa`), o que torna seguro repetir a chamada depois de uma falha de rede.
+
 As operações do painel exigem duas verificações:
 
 1. a aplicação valida o e-mail autenticado contra `ADMIN_EMAILS` em produção;
@@ -98,5 +101,7 @@ Essa chave não é enviada ao navegador. O banco armazena apenas seu hash SHA-25
 - `202609010005_commercial_history.sql`: cria atividades comerciais e a linha do tempo unificada do atendimento.
 - `202609010006_proteger_cadastro_clientes.sql`: preserva os dados do cliente existente no cadastro público.
 - `202609010007_fila_notificacoes_solicitacao.sql`: cria a fila privada de notificações e as funções de reserva e conclusão usadas pelo n8n.
+- `202609010008_restringir_cadastro_ao_worker.sql`: restringe o cadastro público à função `criar_solicitacao_worker`, protegida por segredo.
+- `202609010009_integracao_whatsapp.sql`: cria as funções do chatbot do WhatsApp (solicitação de origem `whatsapp`, observações e cancelamento), com segredo próprio e referência externa. Instruções de aplicação em `docs/whatsapp-supabase.md`.
 
 As migrações documentam a evolução do banco e permitem reproduzir sua estrutura em outro ambiente.
