@@ -192,6 +192,7 @@ type LinhaConversa = {
   etapa: Etapa | null;
   esclarecimentos: string;
   sem_resposta: string;
+  complemento_pendente: string | null;
 };
 type RespostaGemini =
   | {
@@ -592,7 +593,7 @@ async function salvar(
       // Triagem ativa não pertence a nenhum pedido; o vínculo é criado no encerramento.
       'update conversas set mensagens = ?, triagem = ?, pronta_para_revisao = ?, pediu_atendente = ?, ' +
       'encerrada_em = ?, prazo_em_confirmacao = ?, esclarecimentos = ?, sem_resposta = ?, atualizada_em = ?, ' +
-      'pedido_id = null, etapa = null, versao = versao + 1 where numero = ? and versao = ?',
+      'pedido_id = null, etapa = null, complemento_pendente = null, versao = versao + 1 where numero = ? and versao = ?',
     ).bind(...valores, numero, versao).run();
   return resultado.meta.changes === 1;
 }
@@ -694,19 +695,24 @@ async function lerObservacoes(db: D1Database, pedidoId: number) {
   return results;
 }
 
-// Muda a etapa pós-encerramento com a mesma gravação condicional da conversa.
-async function mudarEtapa(db: D1Database, numero: string, versao: number, etapa: Etapa | null) {
-  const r = await db.prepare('update conversas set etapa = ?, versao = versao + 1 where numero = ? and versao = ?')
-    .bind(etapa, numero, versao).run();
+// Muda a etapa pós-encerramento com a mesma gravação condicional da conversa. O complemento
+// pendente só sobrevive quando é informado de novo; qualquer outra mudança o descarta.
+async function mudarEtapa(db: D1Database, numero: string, versao: number, etapa: Etapa | null, pendente: string | null = null) {
+  const r = await db.prepare(
+    'update conversas set etapa = ?, complemento_pendente = ?, versao = versao + 1 where numero = ? and versao = ?',
+  ).bind(etapa, pendente, numero, versao).run();
   return r.meta.changes === 1;
 }
+
+// Cumprimentos e mensagens sem conteúdo não viram complemento pendente.
+const semConteudo = /^(oi+|ola|opa|e ai|eai|bom dia|boa tarde|boa noite|ok|okay|blz|beleza|obrigad[oa]|valeu|vlw|alguem ai|tem alguem ai|oi tudo bem|tudo bem|oi bom dia|oi boa tarde|oi boa noite)?$/;
 
 // Nova solicitação: a conversa recomeça e o pedido anterior continua em pedidos.
 async function recomecar(db: D1Database, numero: string, versao: number, agora: number) {
   const r = await db.prepare(
     "update conversas set mensagens = '[]', triagem = ?, pronta_para_revisao = 0, pediu_atendente = 0, " +
     "encerrada_em = null, prazo_em_confirmacao = null, pedido_id = null, etapa = null, esclarecimentos = '{}', " +
-    "sem_resposta = '[]', atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?",
+    "sem_resposta = '[]', complemento_pendente = null, atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?",
   ).bind(JSON.stringify(triagemVazia()), agora, numero, versao).run();
   return r.meta.changes === 1;
 }
@@ -732,31 +738,42 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
   // Botão de serviço de uma pergunta antiga: o pedido já foi encerrado, então vale como contato comum.
   const cliqueDeServico = recebida.botao.startsWith('servico_');
 
+  // Grava o complemento, volta ao silêncio e confirma com o resumo atualizado.
+  async function registrarComplemento(texto: string): Promise<'ok' | 'conflito'> {
+    if (!(await mudarEtapa(db, recebida.de, linha.versao, null))) return 'conflito';
+    await db.prepare('insert into observacoes_pedido (pedido_id, texto, criada_em) values (?, ?, ?)')
+      .bind(pedidoId, texto, agora).run();
+    console.info('whatsapp_complemento_registrado', { contato, total: observacoes.length + 1 });
+    const pedido = await db.prepare('select triagem from pedidos where id = ?').bind(pedidoId).first<{ triagem: string }>();
+    const triagem = pedido ? lerConversa({ ...linha, mensagens: '[]', triagem: pedido.triagem }).triagem : triagemVazia();
+    await enviar(env, recebida.de, mensagemDeComplemento(triagem, [...observacoes, { texto, criada_em: agora }]));
+    return 'ok';
+  }
+
   if (recebida.botao === botoes.adicionar.id) {
     if (noLimite) {
       if (!(await mudarEtapa(db, recebida.de, linha.versao, 'limite_avisado'))) return 'conflito';
       await enviar(env, recebida.de, textos.limiteDeComplementos);
       return 'ok';
     }
+    // A mensagem que abriu o menu vira observação na hora, sem pedir de novo.
+    if (linha.etapa === 'escolha' && linha.complemento_pendente) {
+      console.info('whatsapp_complemento_pendente_usado', { contato });
+      return registrarComplemento(linha.complemento_pendente);
+    }
     if (!(await mudarEtapa(db, recebida.de, linha.versao, 'complemento'))) return 'conflito';
     await enviar(env, recebida.de, textos.pedirComplemento);
     return 'ok';
   }
 
-  // Depois do menu, texto digitado em vez do clique também é informação adicional.
+  // Depois do menu, texto digitado em vez do clique também é informação adicional
+  // (e substitui a mensagem pendente, que é descartada).
   if ((linha.etapa === 'escolha' || linha.etapa === 'complemento') && !noLimite && !cliqueDeServico) {
     if (!recebida.texto) {
       await enviar(env, recebida.de, textos.somenteTexto);
       return 'ok';
     }
-    if (!(await mudarEtapa(db, recebida.de, linha.versao, null))) return 'conflito';
-    await db.prepare('insert into observacoes_pedido (pedido_id, texto, criada_em) values (?, ?, ?)')
-      .bind(pedidoId, recebida.texto, agora).run();
-    console.info('whatsapp_complemento_registrado', { contato, total: observacoes.length + 1 });
-    const pedido = await db.prepare('select triagem from pedidos where id = ?').bind(pedidoId).first<{ triagem: string }>();
-    const triagem = pedido ? lerConversa({ ...linha, mensagens: '[]', triagem: pedido.triagem }).triagem : triagemVazia();
-    await enviar(env, recebida.de, mensagemDeComplemento(triagem, [...observacoes, { texto: recebida.texto, criada_em: agora }]));
-    return 'ok';
+    return registrarComplemento(recebida.texto);
   }
 
   // No limite, o aviso vai uma vez; depois o contato fica em silêncio até o fim das 24 horas.
@@ -770,8 +787,11 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
     return 'ok';
   }
 
-  if (!(await mudarEtapa(db, recebida.de, linha.versao, 'escolha'))) return 'conflito';
-  console.info('whatsapp_menu_do_pedido', { contato });
+  // A mensagem que abre o menu fica pendente: vira observação se o cliente clicar em
+  // "Adicionar informação". Cumprimentos ("oi", "bom dia") não ficam pendentes.
+  const pendente = recebida.texto && !semConteudo.test(normalizar(recebida.texto)) ? recebida.texto : null;
+  if (!(await mudarEtapa(db, recebida.de, linha.versao, 'escolha', pendente))) return 'conflito';
+  console.info('whatsapp_menu_do_pedido', { contato, pendente: pendente !== null });
   await enviarConteudo(env, recebida.de, menuDoPedido());
   return 'ok';
 }
@@ -781,7 +801,7 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   const linha = await env.DB
     .prepare(
       'select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao, pedido_id, etapa, ' +
-      'esclarecimentos, sem_resposta from conversas where numero = ?',
+      'esclarecimentos, sem_resposta, complemento_pendente from conversas where numero = ?',
     )
     .bind(recebida.de)
     .first<LinhaConversa>();
