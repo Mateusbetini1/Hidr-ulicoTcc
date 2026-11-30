@@ -15,6 +15,21 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
 - A conversa usa as mesmas instruções, o mesmo esquema de resposta e as mesmas validações do
   workflow do n8n. Respostas inválidas do Gemini viram a mensagem padrão de indisponibilidade.
   Áudio, imagem e outros tipos recebem o aviso de que só texto é lido. `reiniciar` apaga a conversa.
+- Pedidos de cancelamento ("cancelar", "cancela", "desisto", "não quero mais", "parar", "quero
+  cancelar o pedido", "chega"...) são reconhecidos pelo Worker, antes do Gemini. Durante a triagem,
+  o bot confirma o cancelamento, apaga a conversa e não cria pedido; o contato não entra em
+  silêncio. Durante o silêncio de um pedido já encerrado, o pedido fica marcado em
+  `pedidos.cancelado_em` e a conversa é apagada. A frase inteira precisa ser o pedido:
+  "para uma prensa" ou "não quero" sozinhos não cancelam.
+- A pergunta do tipo de serviço vai com reply buttons: **Fabricação**, **Reforma/Manutenção**
+  (gravado como `reforma`) e **Não sei**. O serviço clicado é gravado pelo Worker. Se o cliente
+  responder algo vago, como "não", os botões são reenviados uma vez; se continuar vago, o serviço
+  fica "não informado" e a triagem segue.
+- Quando a resposta não faz sentido para a pergunta (o Gemini indica o campo em `unclearField`),
+  o bot pede esclarecimento uma vez, sem gravar a resposta. Se a resposta continuar sem sentido,
+  o dado fica "não informado", não é perguntado de novo e o Worker consulta o Gemini outra vez
+  para seguir com a próxima pergunta. O controle fica em `conversas.esclarecimentos` e
+  `conversas.sem_resposta`.
 - Ofensas e provocações não contam como pedido de atendente: o bot pede respeito e continua a
   triagem. `handoffRequested` vale só para pedido claro de falar com uma pessoa, preço, reclamação
   ou urgência crítica. Respostas curtas ("não", "sei lá", "n sei", "porque") nunca recebem pedido
