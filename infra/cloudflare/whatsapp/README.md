@@ -56,7 +56,13 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
 - Durante essas 24 horas, o bot não volta à triagem. Uma mensagem do contato recebe uma mensagem
   interativa (reply buttons) avisando que o pedido foi recebido, com os botões **Adicionar
   informação** e **Nova solicitação**:
-  - *Adicionar informação* pede o complemento. O texto seguinte é gravado em
+  - A mensagem que abriu o menu fica pendente (`conversas.complemento_pendente`). Se o cliente
+    clicar em *Adicionar informação*, ela vira observação na hora, com a confirmação e o resumo
+    atualizado, sem pedir de novo; por exemplo, "ops, são 20 dias" mandado depois do resumo.
+    Cumprimentos ("oi", "bom dia", "obrigado") não ficam pendentes. A mensagem pendente é
+    descartada em *Nova solicitação*, quando o cliente digita outro texto em vez de clicar (esse
+    texto vira a observação), no cancelamento ou quando a triagem recomeça.
+  - Sem mensagem pendente, *Adicionar informação* pede o complemento. O texto seguinte é gravado em
     `observacoes_pedido`, com data e hora, e o bot confirma reenviando o resumo do pedido com as
     observações. Depois volta ao silêncio. Texto digitado logo após o menu, sem clicar, também
     vale como complemento. São aceitos até 3 complementos por pedido; depois disso, o bot avisa

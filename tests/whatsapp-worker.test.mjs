@@ -677,6 +677,93 @@ test('Nova solicitação mantém o pedido anterior e começa uma triagem nova', 
   assert.equal(new Set(porPedido).size, 2);
 });
 
+// Mensagem que abre o menu fica pendente como complemento.
+test('mensagem que abre o menu vira observação na hora ao clicar em Adicionar informação', async (t) => {
+  const { env, chamadas, logs, avancar } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  avancar(2 * 60_000);
+  await enviarMensagem(env, 'wamid.2', 'ops, errei, são 20 dias');
+  assert.equal(chamadas.enviadas.at(-1).tipo, 'interactive');
+  assert.equal(env.DB.linhas('conversas')[0].complemento_pendente, 'ops, errei, são 20 dias');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 0, 'só vira observação com o clique');
+
+  const instante = avancar(60_000);
+  await clicar(env, 'wamid.3', 'adicionar_informacao');
+  const [obs] = env.DB.linhas('observacoes_pedido');
+  assert.equal(obs.texto, 'ops, errei, são 20 dias');
+  assert.equal(obs.criada_em, instante);
+  const confirmacao = chamadas.enviadas.at(-1).texto;
+  assert.match(confirmacao, /^Informação adicionada ao seu pedido\.\n\nResumo do pedido:\n• Serviço: Reforma/);
+  assert.match(confirmacao, /Observações:\n• 29\/11\/2026 às 08:03: ops, errei, são 20 dias/);
+  assert.doesNotMatch(confirmacao, /Pode escrever/, 'não pede o complemento de novo');
+  const [conversa] = env.DB.linhas('conversas');
+  assert.equal(conversa.etapa, null, 'volta ao silêncio');
+  assert.equal(conversa.complemento_pendente, null);
+  assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_complemento_pendente_usado'));
+});
+
+test('cumprimento que abre o menu não fica pendente: o clique pede o complemento', async (t) => {
+  for (const saudacao of ['oi', 'Bom dia!', 'obrigado', 'alguém aí?', 'ok']) {
+    const { env, chamadas } = cenarioEncerrado(t);
+    await enviarMensagem(env, 'wamid.1', 'É isso');
+    await enviarMensagem(env, 'wamid.2', saudacao);
+    assert.equal(chamadas.enviadas.at(-1).tipo, 'interactive');
+    assert.equal(env.DB.linhas('conversas')[0].complemento_pendente, null, `"${saudacao}" não é complemento`);
+    await clicar(env, 'wamid.3', 'adicionar_informacao');
+    assert.equal(chamadas.enviadas.at(-1).texto, 'Pode escrever a informação que você quer acrescentar ao seu pedido.');
+    await enviarMensagem(env, 'wamid.4', 'são 3 cilindros');
+    assert.deepEqual(env.DB.linhas('observacoes_pedido').map((o) => o.texto), ['são 3 cilindros']);
+    t.mock.restoreAll();
+  }
+});
+
+test('Nova solicitação descarta a mensagem pendente', async (t) => {
+  const { env } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'na verdade são 3 cilindros');
+  await clicar(env, 'wamid.3', 'nova_solicitacao');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 0);
+  assert.equal(env.DB.linhas('conversas')[0].complemento_pendente, null);
+});
+
+test('texto digitado em vez do clique vira a observação e a mensagem pendente é descartada', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  await enviarMensagem(env, 'wamid.2', 'na verdade são 3 cilindros');
+  await enviarMensagem(env, 'wamid.3', 'e a haste é de 60 mm');
+  assert.deepEqual(env.DB.linhas('observacoes_pedido').map((o) => o.texto), ['e a haste é de 60 mm']);
+  assert.equal(env.DB.linhas('conversas')[0].complemento_pendente, null);
+  // Um clique depois disso não reaproveita a mensagem descartada.
+  await enviarMensagem(env, 'wamid.4', 'oi');
+  await clicar(env, 'wamid.5', 'adicionar_informacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Pode escrever a informação que você quer acrescentar ao seu pedido.');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 1);
+});
+
+test('mensagem pendente respeita o limite e some no cancelamento', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await enviarMensagem(env, 'wamid.1', 'É isso');
+  for (let i = 1; i <= 3; i++) {
+    await enviarMensagem(env, `wamid.m${i}`, `complemento ${i} pelo menu`);
+    await clicar(env, `wamid.c${i}`, 'adicionar_informacao');
+  }
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 3);
+  // No limite, a mensagem recebe o aviso e não fica pendente.
+  await enviarMensagem(env, 'wamid.x', 'mais um detalhe');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'A equipe já tem as informações do seu pedido e vai responder por este WhatsApp.');
+  assert.equal(env.DB.linhas('conversas')[0].complemento_pendente, null);
+  await clicar(env, 'wamid.y', 'adicionar_informacao');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 3);
+
+  // Cancelamento com mensagem pendente: nada é gravado como observação.
+  const outro = cenarioEncerrado(t);
+  await enviarMensagem(outro.env, 'wamid.1', 'É isso');
+  await enviarMensagem(outro.env, 'wamid.2', 'são 20 dias');
+  await enviarMensagem(outro.env, 'wamid.3', 'cancelar');
+  assert.equal(outro.env.DB.linhas('observacoes_pedido').length, 0);
+  assert.notEqual(outro.env.DB.linhas('pedidos')[0].cancelado_em, null);
+});
+
 test('"reiniciar" durante o silêncio também começa uma nova solicitação', async (t) => {
   const { env, chamadas } = cenarioEncerrado(t);
   await enviarMensagem(env, 'wamid.1', 'É isso');
