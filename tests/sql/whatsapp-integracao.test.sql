@@ -1,4 +1,4 @@
--- Execute em PostgreSQL isolado, após as migrações 001–009.
+-- Execute em PostgreSQL isolado, após as migrações 001–010.
 -- psql -v ON_ERROR_STOP=1 -f tests/sql/whatsapp-integracao.test.sql
 begin;
 
@@ -170,7 +170,7 @@ begin
   end if;
   if not exists (
     select 1 from public.listar_historico_painel('painel-local-teste', v_id)
-    where tipo = 'observacao' and descricao = 'São 3 cilindros, não 2' and responsavel = 'cliente.whatsapp'
+    where tipo = 'observacao' and descricao = 'São 3 cilindros, não 2' and responsavel = 'Cliente via WhatsApp'
   ) then
     raise exception 'A observação não aparece na linha do tempo do painel';
   end if;
@@ -205,9 +205,17 @@ begin
   if (select status from public.solicitacoes where id = v_id) <> 'cancelado' or
      (select count(*) from public.historico_status
       where solicitacao_id = v_id and status_anterior = 'novo' and status_novo = 'cancelado'
-        and observacao = 'Cancelada pelo cliente pelo WhatsApp') <> 1 then
+        and observacao = 'Status alterado por Cliente via WhatsApp') <> 1 then
     raise exception 'Cancelamento sem status ou histórico corretos';
   end if;
+  -- Na linha do tempo do painel, a mudança de status aparece com o responsável "Cliente via WhatsApp" (migração 010).
+  set local role anon;
+  if (select count(*) from public.listar_historico_painel('painel-local-teste', v_id)
+      where tipo = 'status' and status_anterior = 'novo' and status_novo = 'cancelado'
+        and responsavel = 'Cliente via WhatsApp') <> 1 then
+    raise exception 'O cancelamento não aparece na linha do tempo com o responsável "Cliente via WhatsApp"';
+  end if;
+  reset role;
 
   -- Cancelamento depois que a equipe começou o atendimento: só registra a atividade.
   v_pedido := gen_random_uuid();
@@ -223,7 +231,7 @@ begin
   if (select status from public.solicitacoes where id = v_id) <> 'em_atendimento' or
      (select count(*) from public.atividades_comerciais
       where solicitacao_id = v_id and descricao = 'Cliente pediu o cancelamento pelo WhatsApp'
-        and responsavel_email = 'cliente.whatsapp') <> 1 then
+        and responsavel_email = 'Cliente via WhatsApp') <> 1 then
     raise exception 'O pedido de cancelamento não foi registrado uma única vez';
   end if;
 end;

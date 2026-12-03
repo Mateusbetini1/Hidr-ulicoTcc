@@ -12,6 +12,15 @@ const graphTimeoutMs = 8_000;
 // O waitUntil tem cerca de 30 s após a resposta. Só repete o Gemini se houver folga.
 const prazoParaNovaTentativaMs = 12_000;
 const maxCorpoBytes = 256 * 1024;
+// Supabase de homologação: o Worker só envia para este projeto.
+const supabaseUrl = 'https://zutnvrnsahmwuvlhhcuy.supabase.co';
+const supabaseTimeoutMs = 8_000;
+// Fila de envio: espera de 5 min, 15 min, 45 min... até 3 h, e desiste 24 h após o encerramento.
+const primeiraEsperaMs = 5 * 60 * 1000;
+const maiorEsperaMs = 3 * 60 * 60 * 1000;
+// Pedidos por execução do cron: cabe no limite de 50 consultas ao D1 do plano Free.
+const pedidosPorCron = 3;
+const cronDeLimpeza = '17 6 * * *';
 const servicos = ['fabricacao', 'manutencao', 'reforma', 'nao_sei'] as const;
 const camposTexto = ['aplicacao', 'quantidade', 'medidas', 'problema', 'prazoDesejado'] as const;
 const comandoReiniciar = /^(reiniciar|recomeçar|recomecar|nova conversa)$/i;
@@ -29,6 +38,14 @@ const botoesDeServico = [
   { id: 'servico_nao_sei', title: 'Não sei', servico: 'nao_sei' },
 ] as const;
 const idsAceitos: string[] = [botoes.adicionar.id, botoes.nova.id, ...botoesDeServico.map((b) => b.id)];
+// Botões da confirmação do cancelamento. O id leva o instante da pergunta: "Sim, cancelar" só vale
+// por 30 minutos, para um botão antigo não cancelar uma solicitação nova.
+const botoesDeCancelamento = [
+  { id: 'cancelar_sim', title: 'Sim, cancelar' },
+  { id: 'cancelar_nao', title: 'Não, manter pedido' },
+] as const;
+const botaoDeCancelamento = /^cancelar_(sim|nao):(\d{13})$/;
+const validadeDaConfirmacaoMs = 30 * 60 * 1000;
 // Campos que o Gemini pode indicar como pergunta feita ou resposta sem sentido.
 const camposDaTriagem = ['servico', 'aplicacao', 'quantidade', 'medidas', 'problema', 'prazoDesejado'] as const;
 const nomesDosCampos: Record<(typeof camposDaTriagem)[number], string> = {
@@ -48,9 +65,22 @@ const textos = {
   novaSolicitacao: 'Certo! Vamos começar uma nova solicitação. Qual serviço você precisa para o seu cilindro hidráulico?',
   pedidoExpirado: 'Esse pedido já foi encaminhado para a equipe. Me conte o que você precisa e começamos uma nova solicitação.',
   escolhaServico: 'Para eu encaminhar certo, escolha uma das opções abaixo.',
+  perguntaEmpresa: 'Antes de encaminhar: se quiser, me diga o nome da empresa. Se preferir não informar, é só responder "não".',
   cancelada: 'Tudo bem, cancelei esta solicitação e não vou encaminhá-la à equipe. Se precisar de algo, é só mandar uma nova mensagem.',
   pedidoCancelado: 'Tudo bem, registrei o cancelamento do seu pedido para a equipe. Se precisar de algo, é só mandar uma nova mensagem.',
   nadaParaCancelar: 'Não há nenhuma solicitação em andamento. Se precisar de algo, é só mandar uma nova mensagem.',
+  confirmarCancelamentoDaTriagem: 'Quer mesmo cancelar esta solicitação? Ela não será encaminhada à equipe.',
+  confirmarCancelamentoDoPedido: 'Quer mesmo cancelar o seu pedido? A equipe comercial será avisada do cancelamento.',
+  confirmacaoExpirada: 'Essa confirmação expirou. Se ainda quiser cancelar, é só escrever "cancelar".',
+  pedidoMantido: 'Certo, seu pedido continua com a equipe comercial, que vai responder por este WhatsApp.',
+  triagemMantida: 'Certo, vamos continuar.',
+};
+
+// Esclarecimento pedido pelo código quando a resposta é só um número (veja semSentidoNoCodigo).
+const esclarecimentosDoCodigo: Record<'aplicacao' | 'problema' | 'prazoDesejado', (valor: string) => string> = {
+  aplicacao: () => 'Não entendi a aplicação. Pode me dizer em palavras em qual máquina ou equipamento o cilindro é usado? Se não souber, é só responder "não sei".',
+  problema: () => 'Não entendi. Pode me contar em palavras qual é o problema ou o motivo do serviço? Se não souber, é só responder "não sei".',
+  prazoDesejado: (valor) => `O prazo "${limparValor(valor)}" é em dias, semanas ou meses? Pode me dizer com a unidade, por exemplo "15 dias".`,
 };
 
 // Pedido de cancelamento, conferido no código antes de qualquer consulta ao Gemini.
@@ -76,6 +106,8 @@ const instrucoes = [
   'Ofensas, palavrões, provocações e brincadeiras não são pedido de atendimento nem reclamação. Nesses casos, peça respeito com educação, sem repetir a ofensa, continue a triagem com a próxima pergunta e mantenha handoffRequested e readyForReview como false.',
   'Respostas curtas ou negativas, como "não", "nao", "n", "sei lá", "n sei", "não sei" ou "porque", não são ofensa nem provocação: entenda que o cliente não sabe ou não quer informar, nunca peça respeito por causa delas e siga para o próximo dado.',
   'Não peça telefone, e-mail ou outros dados pessoais; o número do WhatsApp já identifica o contato.',
+  'Não pergunte o nome da empresa: se o cliente ainda não a informou, o sistema pergunta uma única vez, no fim da triagem.',
+  'Em company, registre o nome da empresa que o cliente representa sempre que ele o tiver informado claramente em qualquer mensagem da conversa (por exemplo, "sou da Metalúrgica Silva" ou a resposta à pergunta da empresa). Marca, fabricante ou modelo de equipamento não é a empresa do cliente; não invente. Se ele não informou, não quiser informar ou responder "não", use string vazia e não insista.',
   'Preserve no objeto triage as informações já coletadas, atualizando somente quando o cliente corrigir ou complementar.',
   'Se o cliente corrigir um dado já informado, inclusive o tipo de serviço escolhido por botão (por exemplo "eu errei, era fabricação"), atualize esse campo na triagem e siga com a próxima pergunta pendente. Correção não é resposta sem sentido: mantenha unclearField vazio. Não escreva a confirmação da alteração na reply; o sistema confirma.',
   'Nos campos aplicacao, quantidade, medidas, problema e prazoDesejado, registre só o dado que o cliente informou, com as palavras dele. O valor nao_sei existe somente para o campo servico.',
@@ -142,12 +174,17 @@ const responseJsonSchema = {
     handoffRequested: { type: 'boolean' },
     nextQuestionField: { type: 'string', enum: ['', ...camposDaTriagem] },
     unclearField: { type: 'string', enum: ['', ...camposDaTriagem] },
+    company: { type: 'string' },
   },
-  required: ['reply', 'triage', 'readyForReview', 'handoffRequested', 'nextQuestionField', 'unclearField'],
+  required: ['reply', 'triage', 'readyForReview', 'handoffRequested', 'nextQuestionField', 'unclearField', 'company'],
 };
 
 interface Env {
   DB: D1Database;
+  // Integração com o Supabase. Sem elas, o atendimento funciona e os pedidos ficam na fila.
+  SUPABASE_URL?: string;
+  SUPABASE_PUBLISHABLE_KEY?: string;
+  SUPABASE_WHATSAPP_SECRET?: string;
   WHATSAPP_VERIFY_TOKEN: string;
   WHATSAPP_APP_SECRET: string;
   WHATSAPP_ACCESS_TOKEN: string;
@@ -163,7 +200,8 @@ type Triagem = { servico: Servico } & Record<(typeof camposTexto)[number], strin
 type Mensagem = { role: 'user' | 'assistant'; content: string };
 type Conversa = { mensagens: Mensagem[]; triagem: Triagem };
 // botao: id do botão clicado (mensagem interactive/button_reply), ou '' para as demais.
-type Recebida = { de: string; mensagemId: string; tipo: string; texto: string; botao: string };
+// nome: nome do perfil do contato no WhatsApp (contacts[].profile.name), quando a Meta envia.
+type Recebida = { de: string; mensagemId: string; tipo: string; texto: string; botao: string; nome: string | null };
 type Etapa = 'escolha' | 'complemento' | 'limite_avisado';
 type CampoDaTriagem = (typeof camposDaTriagem)[number];
 // Controle de esclarecimentos: quantas vezes cada dado foi perguntado de novo e quais
@@ -193,11 +231,34 @@ type LinhaConversa = {
   esclarecimentos: string;
   sem_resposta: string;
   complemento_pendente: string | null;
+  nome_perfil: string | null;
+  empresa: string | null;
+  empresa_perguntada: number;
 };
+type LinhaPedido = {
+  id: number;
+  numero: string;
+  triagem: string;
+  pronta_para_revisao: number;
+  pediu_atendente: number;
+  encerrado_em: number;
+  envio_desde: number | null;
+  nome_perfil: string | null;
+  empresa: string | null;
+  referencia: string | null;
+  envio_estado: 'pendente' | 'criada' | 'falhou' | 'cancelado' | 'ignorado';
+  envio_tentativas: number;
+  cancelado_em: number | null;
+  cancelamento_referencia: string | null;
+  cancelamento_enviado_em: number | null;
+};
+type ResultadoSupabase =
+  | { ok: true; valor: unknown }
+  | { ok: false; tipo: 'temporario' | 'definitivo' | 'nao_autorizado'; erro: string };
 type RespostaGemini =
   | {
     ok: true; resposta: string; triagem: Triagem; readyForReview: boolean; handoffRequested: boolean;
-    perguntaSobre: CampoDaTriagem | null; semSentido: CampoDaTriagem | null;
+    perguntaSobre: CampoDaTriagem | null; semSentido: CampoDaTriagem | null; empresa: string;
   }
   | { ok: false; erro: string };
 
@@ -284,6 +345,14 @@ function extrair(aviso: unknown, env: Env) {
       const value = change.value;
       if (!isObject(value.metadata) || value.metadata.phone_number_id !== env.WHATSAPP_PHONE_NUMBER_ID) continue;
 
+      // Nome do perfil de cada contato, indexado pelo número.
+      const nomes = new Map<string, string>();
+      for (const contato of Array.isArray(value.contacts) ? value.contacts : []) {
+        if (isObject(contato) && isObject(contato.profile) && typeof contato.profile.name === 'string') {
+          nomes.set(somenteDigitos(contato.wa_id), contato.profile.name.slice(0, 300));
+        }
+      }
+
       for (const mensagem of Array.isArray(value.messages) ? value.messages : []) {
         if (!isObject(mensagem) || typeof mensagem.id !== 'string' || !mensagem.id || mensagem.id.length > 256) continue;
         const de = somenteDigitos(mensagem.from);
@@ -297,8 +366,8 @@ function extrair(aviso: unknown, env: Env) {
           mensagem.interactive.type === 'button_reply' && isObject(mensagem.interactive.button_reply)
           ? mensagem.interactive.button_reply.id
           : null;
-        const botao = typeof resposta === 'string' && idsAceitos.includes(resposta) ? resposta : '';
-        recebidas.push({ de, mensagemId: mensagem.id, tipo: String(mensagem.type ?? ''), texto, botao });
+        const botao = typeof resposta === 'string' && (idsAceitos.includes(resposta) || botaoDeCancelamento.test(resposta)) ? resposta : '';
+        recebidas.push({ de, mensagemId: mensagem.id, tipo: String(mensagem.type ?? ''), texto, botao, nome: nomes.get(de) ?? null });
       }
 
       // A Meta aceita o envio e só depois avisa se a entrega falhou.
@@ -348,9 +417,12 @@ function lerConversa(linha: LinhaConversa): Conversa {
 // O resumo repete o que o cliente disse; sem "?" a mensagem de encerramento nunca parece uma pergunta.
 const limparValor = (valor: string) => valor.replace(/[?¿]/g, '').replace(/\s+/g, ' ').trim();
 
-// Todos os campos aparecem; vazio ou nao_sei vira "não informado".
-function resumo(triagem: Triagem) {
-  const linhas = [`• Serviço: ${nomesDosServicos[triagem.servico]}`];
+// Todos os campos aparecem; vazio ou nao_sei vira "não informado". A empresa só aparece se informada.
+function resumo(triagem: Triagem, empresa: string | null = null) {
+  const linhas = [
+    ...(empresa ? [`• Empresa: ${limparValor(empresa)}`] : []),
+    `• Serviço: ${nomesDosServicos[triagem.servico]}`,
+  ];
   for (const [campo, rotulo] of [...rotulos, ['prazoDesejado', 'Prazo desejado'] as const]) {
     linhas.push(`• ${rotulo}: ${limparValor(valorLivre(triagem[campo])) || 'não informado'}`);
   }
@@ -358,18 +430,18 @@ function resumo(triagem: Triagem) {
 }
 
 // Texto fixo: o encerramento não depende da reply do Gemini e não faz perguntas.
-function mensagemDeEncerramento(triagem: Triagem, pediuAtendente: boolean) {
+function mensagemDeEncerramento(triagem: Triagem, pediuAtendente: boolean, empresa: string | null = null) {
   if (pediuAtendente) {
-    const temDados = triagem.servico !== 'nao_sei' ||
+    const temDados = triagem.servico !== 'nao_sei' || Boolean(empresa) ||
       camposTexto.some((campo) => limparValor(valorLivre(triagem[campo])));
     return [
       'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.',
-      ...(temDados ? ['', 'Resumo do que você me contou:', resumo(triagem)] : []),
+      ...(temDados ? ['', 'Resumo do que você me contou:', resumo(triagem, empresa)] : []),
     ].join('\n');
   }
   return [
     'Obrigado! Já tenho as informações para a equipe comercial da WG Hidráulica avaliar o seu pedido.',
-    '', 'Resumo:', resumo(triagem), '',
+    '', 'Resumo:', resumo(triagem, empresa), '',
     'A equipe vai dar retorno por este WhatsApp.',
   ].join('\n');
 }
@@ -390,10 +462,10 @@ function observacoesDoResumo(observacoes: Observacao[]) {
 }
 
 // Confirmação do complemento: reenvia o resumo do pedido, agora com as observações. Não faz perguntas.
-function mensagemDeComplemento(triagem: Triagem, observacoes: Observacao[]) {
+function mensagemDeComplemento(triagem: Triagem, observacoes: Observacao[], empresa: string | null = null) {
   return [
     textos.complementoRecebido,
-    '', 'Resumo do pedido:', resumo(triagem), ...observacoesDoResumo(observacoes), '',
+    '', 'Resumo do pedido:', resumo(triagem, empresa), ...observacoesDoResumo(observacoes), '',
     'A equipe vai dar retorno por este WhatsApp.',
   ].join('\n');
 }
@@ -527,6 +599,8 @@ async function chamarGemini(env: Env, pedido: unknown): Promise<RespostaGemini> 
       ok: true,
       perguntaSobre: ehCampo(resultado.nextQuestionField) ? resultado.nextQuestionField : null,
       semSentido: ehCampo(resultado.unclearField) ? resultado.unclearField : null,
+      // Empresa: "não", "não sei" e equivalentes ficam vazios; no máximo 160 caracteres, como no banco.
+      empresa: typeof resultado.company === 'string' ? [...valorLivre(resultado.company)].slice(0, 160).join('').trim() : '',
       resposta: resultado.reply.trim(),
       triagem: nova,
       readyForReview: resultado.readyForReview,
@@ -564,6 +638,172 @@ async function enviarConteudo(env: Env, para: string, conteudo: Conteudo) {
   return false;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Envio ao Supabase (migração 202609010009). O D1 continua sendo a fonte do pedido: se o
+// Supabase estiver fora do ar, o pedido fica na fila e o cron tenta de novo.
+
+// O segredo pode chegar com quebra de linha quando cadastrado pelo pipe do PowerShell.
+const segredoSupabase = (env: Env) => (env.SUPABASE_WHATSAPP_SECRET ?? '').trim();
+
+function supabaseConfigurado(env: Env) {
+  return env.SUPABASE_URL === supabaseUrl && (env.SUPABASE_PUBLISHABLE_KEY ?? '').startsWith('sb_publishable_') &&
+    /^[0-9a-f]{64}$/.test(segredoSupabase(env));
+}
+
+async function chamarSupabase(env: Env, funcao: string, argumentos: Record<string, unknown>): Promise<ResultadoSupabase> {
+  try {
+    const resposta = await fetch(`${supabaseUrl}/rest/v1/rpc/${funcao}`, {
+      method: 'POST',
+      headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY ?? '', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_segredo: segredoSupabase(env), ...argumentos }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(supabaseTimeoutMs),
+    });
+    if (resposta.ok) return { ok: true, valor: await resposta.json() };
+    const corpo: unknown = await resposta.json().catch(() => null);
+    const codigo = isObject(corpo) && typeof corpo.code === 'string' ? corpo.code : '';
+    const erro = `HTTP ${resposta.status}${codigo ? ` ${codigo}` : ''}`;
+    // 42501: segredo ou hash não conferem. É um problema de configuração: o pedido espera na fila.
+    if (codigo === '42501' || resposta.status === 401 || resposta.status === 403) return { ok: false, tipo: 'nao_autorizado', erro };
+    // 22xxx: dados recusados pelo banco. Repetir não adianta.
+    if (codigo.startsWith('22') || codigo === '23514') return { ok: false, tipo: 'definitivo', erro };
+    return { ok: false, tipo: 'temporario', erro };
+  } catch {
+    return { ok: false, tipo: 'temporario', erro: 'supabase_indisponivel' };
+  }
+}
+
+// Nome do perfil do WhatsApp, sem caracteres de controle. Com menos de 2 letras ou números
+// (vazio, uma letra, só emojis), vale "Cliente WhatsApp". No máximo 120 caracteres, como no banco.
+function nomeDoCliente(perfil: string | null) {
+  const limpo = (perfil ?? '').replace(/\p{C}/gu, ' ').replace(/\s+/g, ' ').trim();
+  const letras = (limpo.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  return letras >= 2 ? [...limpo].slice(0, 120).join('').trim() : 'Cliente WhatsApp';
+}
+
+// Descrição da solicitação no painel e no e-mail da equipe, no formato da triagem do site.
+function descricaoDoPedido(pedido: LinhaPedido) {
+  const triagem = lerConversa({ triagem: pedido.triagem, mensagens: '[]' } as LinhaConversa).triagem;
+  const servico = triagem.servico === 'nao_sei' ? 'Não informado' : nomesDosServicos[triagem.servico];
+  return [
+    'Solicitação recebida pelo WhatsApp (triagem automática)',
+    `Serviço: ${servico}`,
+    `Aplicação/equipamento: ${triagem.aplicacao || 'Não informado'}`,
+    `Quantidade: ${triagem.quantidade || 'A confirmar'}`,
+    `Medidas/identificação: ${triagem.medidas || 'A confirmar com a equipe'}`,
+    `Problema: ${triagem.problema || 'Não informado'}`,
+    `Prazo desejado pelo cliente: ${triagem.prazoDesejado || 'Não informado'}`,
+    pedido.pediu_atendente
+      ? 'O cliente pediu para falar com a equipe pelo WhatsApp.'
+      : 'Triagem concluída pelo chatbot. Confirme os dados com o cliente pelo WhatsApp.',
+    'Preço, compatibilidade e prazo de entrega dependem de avaliação da equipe WG.',
+  ].join('\n').slice(0, 3000);
+}
+
+// Registra a falha e agenda a próxima tentativa com espera crescente. Recusa definitiva ou
+// mais de 24 horas desde o início das tentativas encerram as tentativas.
+async function falhaDeEnvio(db: D1Database, pedido: LinhaPedido, agora: number, falha: Extract<ResultadoSupabase, { ok: false }>) {
+  const contato = mascarar(pedido.numero);
+  const tentativas = pedido.envio_tentativas + 1;
+  const desiste = falha.tipo === 'definitivo' || agora - (pedido.envio_desde ?? pedido.encerrado_em) > dia;
+  if (desiste) {
+    await db.prepare(
+      "update pedidos set envio_estado = case when envio_estado = 'pendente' then 'falhou' else envio_estado end, " +
+      'envio_tentativas = ?, envio_erro = ?, envio_proxima_em = null where id = ?',
+    ).bind(tentativas, falha.erro, pedido.id).run();
+    console.error('whatsapp_supabase_desistiu', { contato, estado: pedido.envio_estado, tentativas, erro: falha.erro });
+    return;
+  }
+  const espera = Math.min(primeiraEsperaMs * 3 ** (tentativas - 1), maiorEsperaMs);
+  await db.prepare('update pedidos set envio_tentativas = ?, envio_erro = ?, envio_proxima_em = ? where id = ?')
+    .bind(tentativas, falha.erro, agora + espera, pedido.id).run();
+  const log = falha.tipo === 'nao_autorizado' ? console.error : console.warn;
+  log(falha.tipo === 'nao_autorizado' ? 'whatsapp_supabase_nao_autorizado' : 'whatsapp_supabase_nova_tentativa', {
+    contato, tentativas, erro: falha.erro, proximaEmMinutos: Math.round(espera / 60_000),
+  });
+}
+
+// Leva o pedido ao Supabase: cria a solicitação, envia as observações pendentes e o cancelamento.
+// Pode ser chamada de novo a qualquer momento: cada etapa usa uma referência única.
+async function sincronizarPedido(env: Env, pedidoId: number, agora: number) {
+  const db = env.DB;
+  const pedido = await db.prepare(
+    'select id, numero, triagem, pronta_para_revisao, pediu_atendente, encerrado_em, envio_desde, nome_perfil, empresa, referencia, ' +
+    'envio_estado, envio_tentativas, cancelado_em, cancelamento_referencia, cancelamento_enviado_em from pedidos where id = ?',
+  ).bind(pedidoId).first<LinhaPedido>();
+  if (!pedido || !pedido.referencia || (pedido.envio_estado !== 'pendente' && pedido.envio_estado !== 'criada')) return;
+  const contato = mascarar(pedido.numero);
+  if (!supabaseConfigurado(env)) {
+    await falhaDeEnvio(db, pedido, agora, { ok: false, tipo: 'nao_autorizado', erro: 'supabase_nao_configurado' });
+    return;
+  }
+
+  if (pedido.envio_estado === 'pendente') {
+    const criado = await chamarSupabase(env, 'criar_solicitacao_whatsapp', {
+      p_referencia: pedido.referencia,
+      p_nome: nomeDoCliente(pedido.nome_perfil),
+      p_empresa: pedido.empresa || null,
+      p_whatsapp: pedido.numero,
+      p_descricao: descricaoDoPedido(pedido),
+    });
+    if (!criado.ok || typeof criado.valor !== 'string') {
+      await falhaDeEnvio(db, pedido, agora, criado.ok ? { ok: false, tipo: 'temporario', erro: 'resposta_sem_id' } : criado);
+      return;
+    }
+    await db.prepare(
+      "update pedidos set solicitacao_id = ?, envio_estado = 'criada', envio_erro = null where id = ? and envio_estado = 'pendente'",
+    ).bind(criado.valor, pedido.id).run();
+    pedido.envio_estado = 'criada';
+    console.info('whatsapp_solicitacao_criada', { contato, tentativas: pedido.envio_tentativas + 1 });
+  }
+
+  const { results: observacoes } = await db.prepare(
+    'select id, texto, referencia from observacoes_pedido where pedido_id = ? and enviada_em is null and referencia is not null order by id',
+  ).bind(pedido.id).all<{ id: number; texto: string; referencia: string }>();
+  for (const observacao of observacoes) {
+    const r = await chamarSupabase(env, 'registrar_observacao_whatsapp', {
+      p_referencia_pedido: pedido.referencia, p_referencia: observacao.referencia, p_texto: observacao.texto,
+    });
+    if (!r.ok && r.tipo !== 'definitivo') {
+      await falhaDeEnvio(db, pedido, agora, r);
+      return;
+    }
+    // Observação recusada pelo banco (por exemplo, texto curto demais) não volta para a fila.
+    if (!r.ok) console.warn('whatsapp_supabase_observacao_recusada', { contato, erro: r.erro });
+    await db.prepare('update observacoes_pedido set enviada_em = ? where id = ?').bind(agora, observacao.id).run();
+  }
+
+  if (pedido.cancelado_em !== null && pedido.cancelamento_enviado_em === null && pedido.cancelamento_referencia) {
+    const r = await chamarSupabase(env, 'cancelar_solicitacao_whatsapp', {
+      p_referencia_pedido: pedido.referencia, p_referencia: pedido.cancelamento_referencia,
+    });
+    if (!r.ok && r.tipo !== 'definitivo') {
+      await falhaDeEnvio(db, pedido, agora, r);
+      return;
+    }
+    await db.prepare('update pedidos set cancelamento_enviado_em = ? where id = ?').bind(agora, pedido.id).run();
+    console.info('whatsapp_cancelamento_enviado', { contato, resultado: r.ok ? r.valor : r.erro });
+  }
+
+  await db.prepare('update pedidos set envio_proxima_em = null, envio_erro = null where id = ?').bind(pedido.id).run();
+}
+
+// Cron: pedidos e observações na fila cuja próxima tentativa já chegou.
+async function processarFila(env: Env, agora: number) {
+  const { results } = await env.DB.prepare(
+    "select id from pedidos where envio_estado in ('pendente', 'criada') and envio_proxima_em is not null " +
+    'and envio_proxima_em <= ? order by envio_proxima_em limit ?',
+  ).bind(agora, pedidosPorCron).all<{ id: number }>();
+  for (const { id } of results) {
+    try {
+      await sincronizarPedido(env, id, agora);
+    } catch (erro) {
+      console.error('whatsapp_fila_falhou', { erro: erro instanceof Error ? erro.name : 'erro' });
+    }
+  }
+  if (results.length) console.info('whatsapp_fila', { processados: results.length });
+}
+
 async function registrarMensagem(db: D1Database, id: string) {
   const resultado = await db
     .prepare('insert into mensagens_processadas (id, recebida_em) values (?, ?) on conflict(id) do nothing')
@@ -576,23 +816,26 @@ async function salvar(
   db: D1Database, numero: string, versao: number | null, conversa: Conversa,
   sinais: { readyForReview: boolean; handoffRequested: boolean }, encerradaEm: number | null,
   prazoEmConfirmacao: string | null, controle: Controle, agora: number,
+  contato: { nomePerfil: string | null; empresa: string | null; empresaPerguntada: boolean },
 ) {
   const valores = [
     JSON.stringify(conversa.mensagens), JSON.stringify(conversa.triagem),
     sinais.readyForReview ? 1 : 0, sinais.handoffRequested ? 1 : 0, encerradaEm, prazoEmConfirmacao,
     JSON.stringify(controle.esclarecimentos), JSON.stringify(controle.semResposta), agora,
+    contato.nomePerfil, contato.empresa, contato.empresaPerguntada ? 1 : 0,
   ];
   // Só grava se ninguém alterou a conversa desde a leitura.
   const resultado = versao === null
     ? await db.prepare(
       'insert into conversas (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em, ' +
-      'prazo_em_confirmacao, esclarecimentos, sem_resposta, atualizada_em, versao) ' +
-      'values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
+      'prazo_em_confirmacao, esclarecimentos, sem_resposta, atualizada_em, nome_perfil, empresa, empresa_perguntada, versao) ' +
+      'values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) on conflict(numero) do nothing',
     ).bind(numero, ...valores).run()
     : await db.prepare(
       // Triagem ativa não pertence a nenhum pedido; o vínculo é criado no encerramento.
       'update conversas set mensagens = ?, triagem = ?, pronta_para_revisao = ?, pediu_atendente = ?, ' +
       'encerrada_em = ?, prazo_em_confirmacao = ?, esclarecimentos = ?, sem_resposta = ?, atualizada_em = ?, ' +
+      'nome_perfil = coalesce(?, nome_perfil), empresa = ?, empresa_perguntada = ?, ' +
       'pedido_id = null, etapa = null, complemento_pendente = null, versao = versao + 1 where numero = ? and versao = ?',
     ).bind(...valores, numero, versao).run();
   return resultado.meta.changes === 1;
@@ -609,13 +852,20 @@ async function cancelar(recebida: Recebida, linha: LinhaConversa | null, env: En
   const emSilencio = linha.encerrada_em !== null && agora - linha.encerrada_em < dia;
   const ativa = linha.encerrada_em === null && agora - linha.atualizada_em <= dia;
   // Pedido encerrado (no silêncio ou já expirado) continua salvo; só a conversa é apagada.
-  const pedidoId = linha.encerrada_em !== null ? linha.pedido_id ?? await garantirPedido(env.DB, recebida.de) : null;
+  const pedidoId = linha.encerrada_em !== null ? linha.pedido_id ?? await garantirPedido(env.DB, recebida.de, agora) : null;
   const apagada = await env.DB.prepare('delete from conversas where numero = ? and versao = ?').bind(recebida.de, linha.versao).run();
   if (apagada.meta.changes !== 1) return 'conflito';
   if (emSilencio && pedidoId !== null) {
-    await env.DB.prepare('update pedidos set cancelado_em = ? where id = ? and cancelado_em is null').bind(agora, pedidoId).run();
+    // Pedido que ainda não chegou ao painel não é mais enviado; o que já chegou recebe o cancelamento.
+    await env.DB.prepare(
+      'update pedidos set cancelado_em = ?, cancelamento_referencia = ?, ' +
+      "envio_estado = case when envio_estado = 'pendente' then 'cancelado' else envio_estado end, " +
+      "envio_proxima_em = case when envio_estado = 'criada' then ? else envio_proxima_em end " +
+      'where id = ? and cancelado_em is null',
+    ).bind(agora, crypto.randomUUID(), agora, pedidoId).run();
     console.info('whatsapp_pedido_cancelado', { contato });
     await enviar(env, recebida.de, textos.pedidoCancelado);
+    await sincronizarPedido(env, pedidoId, agora);
   } else if (ativa) {
     console.info('whatsapp_solicitacao_cancelada', { contato });
     await enviar(env, recebida.de, textos.cancelada);
@@ -623,6 +873,48 @@ async function cancelar(recebida: Recebida, linha: LinhaConversa | null, env: En
     await enviar(env, recebida.de, textos.nadaParaCancelar);
   }
   return 'ok';
+}
+
+// O que um cancelamento alcançaria agora (as mesmas condições de cancelar): o pedido encerrado
+// há menos de 24 horas ou a triagem em andamento.
+function alvoDoCancelamento(linha: LinhaConversa | null, agora: number): 'pedido' | 'triagem' | null {
+  if (!linha) return null;
+  if (linha.encerrada_em !== null) return agora - linha.encerrada_em < dia ? 'pedido' : null;
+  return agora - linha.atualizada_em <= dia ? 'triagem' : null;
+}
+
+// Pedido de cancelamento digitado: antes de cancelar, confirma com dois botões. A conversa não
+// muda; sem nada para cancelar, responde direto.
+async function confirmarCancelamento(recebida: Recebida, linha: LinhaConversa | null, env: Env, agora: number) {
+  const alvo = alvoDoCancelamento(linha, agora);
+  if (alvo === null) return cancelar(recebida, linha, env, agora);
+  console.info('whatsapp_cancelamento_perguntado', { contato: mascarar(recebida.de), alvo });
+  await enviarConteudo(env, recebida.de, {
+    type: 'interactive',
+    interactive: {
+      type: 'button',
+      body: { text: alvo === 'pedido' ? textos.confirmarCancelamentoDoPedido : textos.confirmarCancelamentoDaTriagem },
+      action: { buttons: botoesDeCancelamento.map((b) => ({ type: 'reply', reply: { id: `${b.id}:${agora}`, title: b.title } })) },
+    },
+  });
+  return 'ok' as const;
+}
+
+// "Não, manter pedido": nada muda. Na triagem, a última pergunta é repetida (a do serviço, com os botões).
+async function manterSolicitacao(recebida: Recebida, linha: LinhaConversa | null, env: Env, agora: number) {
+  const alvo = alvoDoCancelamento(linha, agora);
+  console.info('whatsapp_cancelamento_desistido', { contato: mascarar(recebida.de), alvo });
+  if (alvo === 'pedido') {
+    await enviar(env, recebida.de, textos.pedidoMantido);
+  } else if (alvo === 'triagem' && linha) {
+    const ultima = lerConversa(linha).mensagens.findLast((m) => m.role === 'assistant')?.content;
+    const servico = ultima ? /^([\s\S]*) \(opções: [^)]*\)$/.exec(ultima) : null;
+    if (servico) await enviarConteudo(env, recebida.de, perguntaDoServico(`${textos.triagemMantida} ${servico[1]}`));
+    else await enviar(env, recebida.de, ultima ? `${textos.triagemMantida} ${ultima}` : textos.novaSolicitacao);
+  } else {
+    await enviar(env, recebida.de, textos.nadaParaCancelar);
+  }
+  return 'ok' as const;
 }
 
 // Correções: um dado que já tinha valor e recebeu outro valor nesta mensagem.
@@ -660,6 +952,43 @@ function informadoNaMensagem(valor: string, mensagem: string) {
   return palavras.length > 0 && presentes >= Math.ceil(palavras.length / 2);
 }
 
+// Reforço ao unclearField do Gemini, que às vezes aceita números soltos: um número sozinho não
+// responde aplicação nem problema, e um prazo só com número, sem unidade nem data ("213"), é
+// ambíguo. Só vale para o dado que recebeu valor nesta mensagem.
+function semSentidoNoCodigo(antes: Triagem, depois: Triagem): keyof typeof esclarecimentosDoCodigo | null {
+  for (const campo of ['aplicacao', 'problema', 'prazoDesejado'] as const) {
+    const valor = depois[campo].trim();
+    if (!valor || normalizar(valor) === normalizar(antes[campo])) continue;
+    if (campo === 'prazoDesejado' ? /^\d+(?:[.,]\d+)?$/.test(valor) : !/\p{L}/u.test(valor)) return campo;
+  }
+  return null;
+}
+
+// Resposta à pergunta da empresa que é recusa: "não", "prefiro não informar", "pessoa física"...
+// Qualquer resposta que começa com "não" também vale como recusa.
+const recusaDeEmpresa = new RegExp('^(?:' + [
+  'prefiro nao(?: informar| dizer| falar| passar)?',
+  '(?:eu )?(?:nao|n|num) (?:quero|vou|preciso|posso|gostaria de)(?: informar| dizer| falar| passar)?(?: nao)?',
+  'sem empresa', 'nenhuma', 'pessoa fisica', '(?:sou |e )?particular', 'uso proprio', '(?:sou )?autonomo', 'pular', 'passo',
+].join('|') + ')$');
+function recusaDaEmpresa(texto: string) {
+  const t = normalizar(texto);
+  return semInformacao.test(t) || recusaDeEmpresa.test(t) || /^(?:nao|num)\b/.test(t);
+}
+
+// A resposta à pergunta da empresa vira o nome da empresa: sem caracteres de controle, sem
+// "é a", "a empresa é", "sou da"... no começo, e com no máximo 160 caracteres, como no banco.
+// Precisa de pelo menos uma letra: só números ("213") não é nome de empresa.
+function empresaDaResposta(texto: string) {
+  const nome = texto.replace(/\p{C}/gu, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/^(?:(?:a|o)\s+)?(?:nome\s+da\s+)?empresa\s*(?:(?:é|e|eh)\s+|:\s*)/iu, '')
+    .replace(/^(?:(?:é|eh)\s+(?:(?:a|o)\s+)?|e\s+(?:a|o)\s+)/iu, '')
+    .replace(/^(?:sou|somos|trabalho|falo|aqui\s+(?:é|e))\s+(?:d[aoe]s?|n[ao]s?)\s+/iu, '')
+    .replace(/^["'“”]+|["'“”.!,;\s]+$/gu, '').trim();
+  const limitado = [...nome].slice(0, 160).join('').trim();
+  return /\p{L}/u.test(limitado) && (limitado.match(/[\p{L}\p{N}]/gu) ?? []).length >= 2 ? limitado : null;
+}
+
 // Pergunta do tipo de serviço com botões de resposta. Nenhum texto passa de 1.024 caracteres.
 const perguntaDoServico = (texto: string): Conteudo => ({
   type: 'interactive',
@@ -673,13 +1002,18 @@ const perguntaDoServico = (texto: string): Conteudo => ({
 const textoDaPerguntaDoServico = (texto: string) => `${texto} (opções: ${botoesDeServico.map((b) => b.title).join(', ')})`;
 
 // Copia a conversa encerrada para pedidos e liga a conversa ao pedido. Só uma execução vence:
-// a cópia exige que a conversa ainda não tenha pedido.
-async function garantirPedido(db: D1Database, numero: string): Promise<number | null> {
+// a cópia exige que a conversa ainda não tenha pedido. O pedido entra na fila de envio ao Supabase
+// quando o encerramento é recente (até 1 h); encerramentos antigos, de antes da integração, ficam
+// como 'ignorado' e não são enviados.
+async function garantirPedido(db: D1Database, numero: string, agora = Date.now()): Promise<number | null> {
+  const recente = agora - 60 * 60 * 1000;
   const criado = await db.prepare(
-    'insert into pedidos (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrado_em) ' +
-    'select numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em from conversas ' +
-    'where numero = ? and encerrada_em is not null and pedido_id is null returning id',
-  ).bind(numero).first<{ id: number }>();
+    'insert into pedidos (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrado_em, ' +
+    'nome_perfil, empresa, referencia, envio_estado, envio_proxima_em, envio_desde) ' +
+    'select numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrada_em, nome_perfil, empresa, ?, ' +
+    "case when encerrada_em >= ? then 'pendente' else 'ignorado' end, case when encerrada_em >= ? then ? end, ? " +
+    'from conversas where numero = ? and encerrada_em is not null and pedido_id is null returning id',
+  ).bind(crypto.randomUUID(), recente, recente, agora, agora, numero).first<{ id: number }>();
   if (criado) {
     await db.prepare('update conversas set pedido_id = ? where numero = ? and pedido_id is null').bind(criado.id, numero).run();
   }
@@ -712,7 +1046,8 @@ async function recomecar(db: D1Database, numero: string, versao: number, agora: 
   const r = await db.prepare(
     "update conversas set mensagens = '[]', triagem = ?, pronta_para_revisao = 0, pediu_atendente = 0, " +
     "encerrada_em = null, prazo_em_confirmacao = null, pedido_id = null, etapa = null, esclarecimentos = '{}', " +
-    "sem_resposta = '[]', complemento_pendente = null, atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?",
+    "sem_resposta = '[]', complemento_pendente = null, empresa = null, empresa_perguntada = 0, " +
+    'atualizada_em = ?, versao = versao + 1 where numero = ? and versao = ?',
   ).bind(JSON.stringify(triagemVazia()), agora, numero, versao).run();
   return r.meta.changes === 1;
 }
@@ -722,15 +1057,16 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
   const db = env.DB;
   const contato = mascarar(recebida.de);
   if (recebida.botao === botoes.nova.id || comandoReiniciar.test(recebida.texto)) {
-    await garantirPedido(db, recebida.de);
+    await garantirPedido(db, recebida.de, agora);
     if (!(await recomecar(db, recebida.de, linha.versao, agora))) return 'conflito';
     console.info('whatsapp_nova_solicitacao', { contato });
     await enviar(env, recebida.de, textos.novaSolicitacao);
     return 'ok';
   }
 
-  const pedidoId = linha.pedido_id ?? await garantirPedido(db, recebida.de);
-  if (pedidoId === null) return 'conflito';
+  const pedidoEncontrado = linha.pedido_id ?? await garantirPedido(db, recebida.de, agora);
+  if (pedidoEncontrado === null) return 'conflito';
+  const pedidoId: number = pedidoEncontrado;
   // garantirPedido não altera a versão, então a linha lida continua válida para as gravações abaixo.
   const observacoes = await lerObservacoes(db, pedidoId);
   const noLimite = observacoes.length >= limiteDeComplementos;
@@ -741,12 +1077,17 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
   // Grava o complemento, volta ao silêncio e confirma com o resumo atualizado.
   async function registrarComplemento(texto: string): Promise<'ok' | 'conflito'> {
     if (!(await mudarEtapa(db, recebida.de, linha.versao, null))) return 'conflito';
-    await db.prepare('insert into observacoes_pedido (pedido_id, texto, criada_em) values (?, ?, ?)')
-      .bind(pedidoId, texto, agora).run();
+    await db.prepare('insert into observacoes_pedido (pedido_id, texto, criada_em, referencia) values (?, ?, ?, ?)')
+      .bind(pedidoId, texto, agora, crypto.randomUUID()).run();
+    // A observação entra na fila de envio do pedido (o pedido pendente já está na fila).
+    await db.prepare("update pedidos set envio_proxima_em = coalesce(envio_proxima_em, ?) where id = ? and envio_estado = 'criada'")
+      .bind(agora, pedidoId).run();
     console.info('whatsapp_complemento_registrado', { contato, total: observacoes.length + 1 });
-    const pedido = await db.prepare('select triagem from pedidos where id = ?').bind(pedidoId).first<{ triagem: string }>();
+    const pedido = await db.prepare('select triagem, empresa from pedidos where id = ?').bind(pedidoId)
+      .first<{ triagem: string; empresa: string | null }>();
     const triagem = pedido ? lerConversa({ ...linha, mensagens: '[]', triagem: pedido.triagem }).triagem : triagemVazia();
-    await enviar(env, recebida.de, mensagemDeComplemento(triagem, [...observacoes, { texto, criada_em: agora }]));
+    await enviar(env, recebida.de, mensagemDeComplemento(triagem, [...observacoes, { texto, criada_em: agora }], pedido?.empresa ?? null));
+    await sincronizarPedido(env, pedidoId, agora);
     return 'ok';
   }
 
@@ -801,14 +1142,23 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   const linha = await env.DB
     .prepare(
       'select mensagens, triagem, encerrada_em, atualizada_em, versao, prazo_em_confirmacao, pedido_id, etapa, ' +
-      'esclarecimentos, sem_resposta, complemento_pendente from conversas where numero = ?',
+      'esclarecimentos, sem_resposta, complemento_pendente, nome_perfil, empresa, empresa_perguntada ' +
+      'from conversas where numero = ?',
     )
     .bind(recebida.de)
     .first<LinhaConversa>();
   const contato = mascarar(recebida.de);
 
-  // Cancelamento é conferido no código, antes do silêncio e do Gemini.
-  if (pedidoDeCancelamento.test(normalizar(recebida.texto))) return cancelar(recebida, linha, env, agora);
+  // Cancelamento é conferido no código, antes do silêncio e do Gemini, e só acontece depois do
+  // clique em "Sim, cancelar" (dentro de 30 minutos).
+  const clique = botaoDeCancelamento.exec(recebida.botao);
+  if (clique?.[1] === 'nao') return manterSolicitacao(recebida, linha, env, agora);
+  if (clique) {
+    if (agora - Number(clique[2]) <= validadeDaConfirmacaoMs) return cancelar(recebida, linha, env, agora);
+    await enviar(env, recebida.de, textos.confirmacaoExpirada);
+    return 'ok';
+  }
+  if (pedidoDeCancelamento.test(normalizar(recebida.texto))) return confirmarCancelamento(recebida, linha, env, agora);
 
   if (linha && linha.encerrada_em !== null && agora - linha.encerrada_em < dia) {
     return atenderAposEncerramento(recebida, linha, env, agora);
@@ -818,7 +1168,13 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   const ativa = linha && linha.encerrada_em === null && agora - linha.atualizada_em <= dia ? linha : null;
   const anterior = ativa ? lerConversa(ativa) : { mensagens: [], triagem: triagemVazia() };
   const controle = lerControle(ativa);
-  if (linha?.encerrada_em != null) await garantirPedido(env.DB, recebida.de);
+  if (linha?.encerrada_em != null) await garantirPedido(env.DB, recebida.de, agora);
+  // Empresa: vem no campo company quando o cliente a informa. Se ainda faltar quando a triagem
+  // fica pronta, é perguntada uma única vez.
+  let empresa = ativa?.empresa ?? null;
+  let empresaPerguntada = ativa?.empresa_perguntada === 1;
+  let perguntandoEmpresa = false;
+  const dadosDoContato = () => ({ nomePerfil: recebida.nome, empresa, empresaPerguntada });
 
   // Botão de um menu antigo, depois das 24 horas ou de uma nova solicitação.
   if (recebida.botao === botoes.adicionar.id || recebida.botao === botoes.nova.id) {
@@ -843,6 +1199,10 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
     await enviar(env, recebida.de, textos.somenteTexto);
     return 'ok';
   }
+  // A mensagem responde à pergunta da empresa, feita na última mensagem do bot: a triagem já estava
+  // pronta, e a resposta vale como empresa mesmo que o Gemini não a reconheça como nome.
+  const respondendoEmpresa = empresaPerguntada && !escolhido &&
+    (anterior.mensagens.findLast((m) => m.role === 'assistant')?.content ?? '').endsWith(textos.perguntaEmpresa);
   let triagemBase: Triagem = { ...anterior.triagem, ...(escolhido ? { servico: escolhido.servico } : {}) };
   if (escolhido?.servico === 'nao_sei' && !controle.semResposta.includes('servico')) controle.semResposta.push('servico');
 
@@ -870,7 +1230,7 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
       // Guarda o que o cliente escreveu para a próxima consulta não perder o dado informado.
       const guardado = await salvar(
         env.DB, recebida.de, linha ? linha.versao : null, { mensagens, triagem: triagemBase },
-        { readyForReview: false, handoffRequested: false }, null, prazoEmConfirmacao, controle, agora,
+        { readyForReview: false, handoffRequested: false }, null, prazoEmConfirmacao, controle, agora, dadosDoContato(),
       );
       if (!guardado) return 'conflito';
       await enviar(env, recebida.de, textos.falha);
@@ -888,14 +1248,27 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
     }
     const corrigidos = camposCorrigidos(anterior.triagem, gemini.triagem);
 
-    if (gemini.handoffRequested || gemini.readyForReview) {
+    // Número solto como aplicação, problema ou prazo: o código pede o esclarecimento, mesmo que o
+    // Gemini tenha aceitado o valor ou marcado a triagem como pronta.
+    const numeroSolto = respondendoEmpresa ? null : semSentidoNoCodigo(triagemBase, gemini.triagem);
+    if (numeroSolto) {
+      console.info('whatsapp_numero_sem_sentido', { contato, campo: numeroSolto });
+      if (gemini.handoffRequested) gemini.triagem[numeroSolto] = triagemBase[numeroSolto];
+      else {
+        gemini.resposta = esclarecimentosDoCodigo[numeroSolto](gemini.triagem[numeroSolto]);
+        gemini.readyForReview = false;
+      }
+    }
+
+    // Na resposta à pergunta da empresa, a triagem encerra (salvo pedido de atendente, que também encerra).
+    if (gemini.handoffRequested || gemini.readyForReview || respondendoEmpresa) {
       resultado = gemini;
       break;
     }
 
-    // Correção não conta como resposta sem sentido.
-    const semSentido = gemini.semSentido && !controle.semResposta.includes(gemini.semSentido) &&
-      !corrigidos.includes(gemini.semSentido) ? gemini.semSentido : null;
+    // Correção não conta como resposta sem sentido (o número solto conta).
+    const semSentido = numeroSolto ?? (gemini.semSentido && !controle.semResposta.includes(gemini.semSentido) &&
+      !corrigidos.includes(gemini.semSentido) ? gemini.semSentido : null);
     // Depois que os botões aparecem, o serviço continua pendente até ser escolhido, mesmo que o
     // Gemini passe para outra pergunta (por exemplo, quando o cliente responde só "não").
     const perguntaServico = gemini.triagem.servico === 'nao_sei' && !controle.semResposta.includes('servico') &&
@@ -949,23 +1322,43 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   } else if (confirmacao) {
     textoDosBotoes = `${confirmacao} ${textoDosBotoes}`;
   }
+  if (respondendoEmpresa) {
+    // Resposta à pergunta da empresa: recusa e pedido de atendente ficam sem empresa; uma correção
+    // de dado só traz empresa se o Gemini a encontrou; nos demais casos, a própria resposta é a empresa.
+    if (!resultado.handoffRequested) resultado.readyForReview = true;
+    const informada = recusaDaEmpresa(textoDoCliente) || resultado.handoffRequested
+      ? null
+      : resultado.empresa || (corrigidos.length ? null : empresaDaResposta(textoDoCliente));
+    if (informada) empresa = informada;
+  } else if (resultado.empresa) {
+    // A empresa informada em qualquer outra mensagem vale (e uma nova substitui a anterior);
+    // company vazio mantém a já registrada.
+    empresa = resultado.empresa;
+  }
+
   const prazo = resultado.triagem.prazoDesejado;
   if (resultado.handoffRequested) {
-    enviada = mensagemDeEncerramento(resultado.triagem, true);
+    // Pedido de atendente encerra na hora, sem perguntar a empresa.
+    enviada = mensagemDeEncerramento(resultado.triagem, true, empresa);
     encerradaEm = agora;
   } else if (resultado.readyForReview) {
     if (prazoImprovavel(prazo, agora) && prazoEmConfirmacao === null) {
       enviada = mensagemDeConfirmacaoDoPrazo(prazo);
       prazoEmConfirmacao = prazo;
       confirmandoPrazo = true;
+    } else if (!empresaPerguntada && !empresa) {
+      // Última pergunta da triagem, opcional, feita uma única vez e pulada se a empresa já foi informada.
+      enviada = textos.perguntaEmpresa;
+      empresaPerguntada = true;
+      perguntandoEmpresa = true;
     } else {
-      enviada = mensagemDeEncerramento(resultado.triagem, false);
+      enviada = mensagemDeEncerramento(resultado.triagem, false, empresa);
       encerradaEm = agora;
     }
   }
-  // No encerramento e na confirmação do prazo, a correção é confirmada antes do texto fixo.
-  if ((encerradaEm !== null || confirmandoPrazo) && confirmacao) enviada = `${confirmacao}\n\n${enviada}`;
-  const conteudo = textoDosBotoes !== null && encerradaEm === null && !confirmandoPrazo
+  // No encerramento e nas perguntas fixas, a correção é confirmada antes do texto fixo.
+  if ((encerradaEm !== null || confirmandoPrazo || perguntandoEmpresa) && confirmacao) enviada = `${confirmacao}\n\n${enviada}`;
+  const conteudo = textoDosBotoes !== null && encerradaEm === null && !confirmandoPrazo && !perguntandoEmpresa
     ? perguntaDoServico(textoDosBotoes)
     : null;
   if (conteudo && textoDosBotoes !== null) enviada = textoDaPerguntaDoServico(textoDosBotoes);
@@ -974,18 +1367,23 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
     env.DB, recebida.de, linha ? linha.versao : null,
     { mensagens: [...mensagens, { role: 'assistant', content: enviada }], triagem: resultado.triagem },
     { readyForReview: encerradaEm !== null && resultado.readyForReview, handoffRequested: resultado.handoffRequested },
-    encerradaEm, prazoEmConfirmacao, controle, agora,
+    encerradaEm, prazoEmConfirmacao, controle, agora, dadosDoContato(),
   );
   if (!salvo) return 'conflito';
+  let pedidoId: number | null = null;
   if (encerradaEm !== null) {
-    await garantirPedido(env.DB, recebida.de);
+    pedidoId = await garantirPedido(env.DB, recebida.de, agora);
     console.info('whatsapp_triagem_encerrada', {
       contato, prontaParaRevisao: resultado.readyForReview, pediuAtendente: resultado.handoffRequested,
     });
   } else if (confirmandoPrazo) {
     console.info('whatsapp_prazo_em_confirmacao', { contato });
+  } else if (perguntandoEmpresa) {
+    console.info('whatsapp_empresa_perguntada', { contato });
   }
   await (conteudo ? enviarConteudo(env, recebida.de, conteudo) : enviar(env, recebida.de, enviada));
+  // Depois da mensagem ao cliente: a primeira tentativa de levar o pedido ao painel.
+  if (pedidoId !== null) await sincronizarPedido(env, pedidoId, agora);
   return 'ok';
 }
 
@@ -1046,8 +1444,14 @@ async function fetchHandler(request: Request, env: Env, ctx: ExecutionContext) {
   return new Response(null, { status: 405, headers: { Allow: 'GET, POST' } });
 }
 
-// Limpeza diária: o histórico só é usado por 24 h; mantém sete dias para consulta da equipe.
-async function scheduled(_controller: ScheduledController, env: Env) {
+// Dois crons: a cada 5 minutos, a fila de envio ao Supabase; uma vez por dia, a limpeza.
+async function scheduled(controller: ScheduledController, env: Env) {
+  if (controller.cron !== cronDeLimpeza) {
+    await processarFila(env, Date.now());
+    return;
+  }
+  // Limpeza diária: o histórico só é usado por 24 h; mantém sete dias para consulta da equipe.
+  // Pedidos e observações não são apagados.
   const limite = Date.now() - retencaoMs;
   const [mensagens, conversas] = await env.DB.batch([
     env.DB.prepare('delete from mensagens_processadas where recebida_em < ?').bind(limite),

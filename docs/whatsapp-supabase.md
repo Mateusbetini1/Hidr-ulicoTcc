@@ -18,7 +18,7 @@ atendimento: o site, o painel e as notificações continuam como estão.
     registra "Solicitação recebida pelo WhatsApp", e o aviso para a equipe entra na fila de
     notificações pelo trigger da migração 007.
   - `registrar_observacao_whatsapp`: grava o complemento do cliente como observação na linha do
-    tempo, com o responsável `cliente.whatsapp`.
+    tempo, com o responsável `cliente.whatsapp` ("Cliente via WhatsApp" depois da migração 010).
   - `cancelar_solicitacao_whatsapp`: cancela a solicitação se o status ainda for `novo`. Depois
     disso, só registra a observação "Cliente pediu o cancelamento pelo WhatsApp".
 - Repetir uma chamada com a mesma referência devolve o registro já criado, sem duplicar.
@@ -135,12 +135,79 @@ alter table public.solicitacoes drop column referencia_externa;
 commit;
 ```
 
+## Migração 010: responsável "Cliente via WhatsApp" na linha do tempo
+
+A linha do tempo do painel (`listar_historico_painel`) junta `historico_status` e
+`atividades_comerciais`. Numa mudança de status, o responsável é o nome que vem depois de "Status
+alterado por" na observação; sem esse formato, aparece "Sistema". Com a 009, o cancelamento pelo
+WhatsApp aparece com o responsável "Sistema", e as observações do cliente com `cliente.whatsapp`.
+
+A migração `202609010010_responsavel_cliente_whatsapp.sql`:
+
+- substitui `cancelar_solicitacao_whatsapp`, que passa a gravar "Status alterado por Cliente via
+  WhatsApp" no histórico (e "Cliente via WhatsApp" como responsável da atividade, quando a equipe
+  já começou o atendimento);
+- substitui `registrar_observacao_whatsapp`, com o responsável "Cliente via WhatsApp";
+- corrige os registros que a 009 já gravou, só em solicitações de origem `whatsapp`.
+
+Nenhuma tabela muda, as assinaturas e as permissões são as mesmas, e o Worker não precisa de
+alteração. Aplique depois da 009, no projeto **`zutnvrnsahmwuvlhhcuy`**:
+
+1. Conferir que a 009 está aplicada e a 010 ainda não:
+
+   ```sql
+   select
+     to_regprocedure('public.cancelar_solicitacao_whatsapp(text,uuid,uuid)') is not null as migracao_009_aplicada,
+     position('Cliente via WhatsApp' in pg_get_functiondef(to_regprocedure('public.cancelar_solicitacao_whatsapp(text,uuid,uuid)'))) = 0 as migracao_010_pendente;
+   ```
+
+   As duas colunas devem ser `true`. Se `migracao_010_pendente` for `false`, a 010 já foi aplicada.
+
+2. Copiar todo o conteúdo de `supabase/migrations/202609010010_responsavel_cliente_whatsapp.sql`
+   para uma nova consulta do SQL Editor e executar. O arquivo está entre `begin` e `commit`: se algo
+   falhar, nada é gravado. Executar de novo não causa problema.
+
+3. Conferir:
+
+   ```sql
+   select
+     position('Status alterado por Cliente via WhatsApp' in pg_get_functiondef('public.cancelar_solicitacao_whatsapp(text,uuid,uuid)'::regprocedure)) > 0 as cancelar_atualizada,
+     position('Cliente via WhatsApp' in pg_get_functiondef('public.registrar_observacao_whatsapp(text,uuid,uuid,text)'::regprocedure)) > 0 as observar_atualizada,
+     has_function_privilege('anon', 'public.cancelar_solicitacao_whatsapp(text,uuid,uuid)', 'EXECUTE') as anon_cancela,
+     has_function_privilege('anon', 'public.registrar_observacao_whatsapp(text,uuid,uuid,text)', 'EXECUTE') as anon_observa,
+     not has_function_privilege('authenticated', 'public.cancelar_solicitacao_whatsapp(text,uuid,uuid)', 'EXECUTE') as authenticated_sem_acesso,
+     not exists (
+       select 1 from public.historico_status h join public.solicitacoes s on s.id = h.solicitacao_id
+       where s.origem = 'whatsapp' and h.observacao = 'Cancelada pelo cliente pelo WhatsApp'
+     ) as historico_corrigido,
+     not exists (
+       select 1 from public.atividades_comerciais a join public.solicitacoes s on s.id = a.solicitacao_id
+       where s.origem = 'whatsapp' and a.responsavel_email = 'cliente.whatsapp'
+     ) as atividades_corrigidas;
+   ```
+
+   Todas as colunas devem ser `true`.
+
+Para reverter a 010, execute os blocos das duas funções da migração 009 trocando `create function`
+por `create or replace function`, e depois volte os textos dos registros:
+
+```sql
+update public.historico_status h set observacao = 'Cancelada pelo cliente pelo WhatsApp'
+from public.solicitacoes s
+where s.id = h.solicitacao_id and s.origem = 'whatsapp'
+  and h.observacao = 'Status alterado por Cliente via WhatsApp';
+update public.atividades_comerciais a set responsavel_email = 'cliente.whatsapp'
+from public.solicitacoes s
+where s.id = a.solicitacao_id and s.origem = 'whatsapp' and a.responsavel_email = 'Cliente via WhatsApp';
+```
+
 ## Testes
 
 `tests/sql/whatsapp-integracao.test.sql` cobre segredo ausente, incorreto ou do site, dados
 inválidos, repetição sem duplicar, cliente do site reaproveitado pelos dígitos, observação na linha
-do tempo, cancelamento com status `novo` e cancelamento depois do início do atendimento. Execute
-num PostgreSQL descartável com as migrações 001–009, nunca no banco de homologação:
+do tempo, cancelamento com status `novo` (com o responsável "Cliente via WhatsApp" na linha do
+tempo) e cancelamento depois do início do atendimento. Execute num PostgreSQL descartável com as
+migrações 001–010, nunca no banco de homologação:
 
 ```powershell
 psql -v ON_ERROR_STOP=1 -f tests/sql/whatsapp-integracao.test.sql
