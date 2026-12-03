@@ -127,7 +127,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
           <div>
             <p className="eyebrow">WG Hidráulica</p>
             <h1>Central comercial</h1>
-            <p className="subtitle">Solicitações reais recebidas pelo site.</p>
+            <p className="subtitle">Solicitações recebidas pelo site e pelo WhatsApp.</p>
           </div>
           <Link className="primary-button primary-link" href="/contato">+ Nova oportunidade</Link>
         </header>
