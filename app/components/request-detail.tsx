@@ -11,6 +11,7 @@ import type { Solicitacao } from '../lib/supabase-dashboard';
 import { QuoteBuilder } from './quote-builder';
 import { RequestHistory } from './request-history';
 import { SystemSidebar } from './system-sidebar';
+import { OriginBadge } from './origin-badge';
 
 function formatDate(value: string) {
   return new Intl.DateTimeFormat('pt-BR', {
@@ -114,7 +115,7 @@ export function RequestDetail({
               <div><dt>Empresa</dt><dd>{initialRequest.empresa || 'Não informada'}</dd></div>
               <div><dt>WhatsApp</dt><dd>{initialRequest.whatsapp}</dd></div>
               <div><dt>E-mail</dt><dd>{initialRequest.email || 'Não informado'}</dd></div>
-              <div><dt>Origem</dt><dd>{initialRequest.origem}</dd></div>
+              <div><dt>Origem</dt><dd><OriginBadge origem={initialRequest.origem} /></dd></div>
             </dl>
             <div className="contact-actions">
               <a href={whatsappUrl} target="_blank" rel="noreferrer">Conversar no WhatsApp</a>

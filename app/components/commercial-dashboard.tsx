@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { commercialStatusLabels, funnelStatuses } from '../lib/commercial-status';
 import type { Solicitacao } from '../lib/supabase-dashboard';
+import { OriginBadge } from './origin-badge';
 import { SystemSidebar } from './system-sidebar';
 
 async function fetchSolicitacoes() {
@@ -93,7 +94,16 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
       })),
     [solicitacoes],
   );
-  const maxFunnelValue = Math.max(1, ...funnel.map(({ value }) => value));
+  const closed = useMemo(
+    () =>
+      (['concluido', 'cancelado'] as const).map((status) => ({
+        status,
+        label: commercialStatusLabels[status],
+        value: solicitacoes.filter((item) => item.status === status).length,
+      })),
+    [solicitacoes],
+  );
+  const maxFunnelValue = Math.max(1, ...funnel.map(({ value }) => value), ...closed.map(({ value }) => value));
 
   async function updateStatus(id: string, status: string) {
     setUpdatingId(id);
@@ -160,7 +170,10 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
                 <article className="opportunity real-opportunity" key={item.id}>
                   <span className="company-mark">{initials(item.cliente_nome)}</span>
                   <div className="opportunity-copy">
-                    <strong>{item.empresa || item.cliente_nome}</strong>
+                    <div className="opportunity-title">
+                      <strong>{item.empresa || item.cliente_nome}</strong>
+                      <OriginBadge origem={item.origem} />
+                    </div>
                     <p>{item.descricao}</p>
                     <small>{item.cliente_nome} · {item.whatsapp} · {formatDate(item.criado_em)}</small>
                   </div>
@@ -190,6 +203,13 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
             <div className="funnel-list">
               {funnel.map(({ status, label, value }) => (
                 <div className="funnel-row" key={status}>
+                  <div><span>{label}</span><strong>{value}</strong></div>
+                  <div className="track"><span style={{ width: `${(value / maxFunnelValue) * 100}%` }} /></div>
+                </div>
+              ))}
+              <p className="funnel-divider">Encerrados</p>
+              {closed.map(({ status, label, value }) => (
+                <div className={`funnel-row funnel-${status}`} key={status}>
                   <div><span>{label}</span><strong>{value}</strong></div>
                   <div className="track"><span style={{ width: `${(value / maxFunnelValue) * 100}%` }} /></div>
                 </div>
