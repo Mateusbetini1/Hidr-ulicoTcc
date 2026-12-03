@@ -16,10 +16,13 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   workflow do n8n. Respostas inválidas do Gemini viram a mensagem padrão de indisponibilidade.
   Áudio, imagem e outros tipos recebem o aviso de que só texto é lido. `reiniciar` apaga a conversa.
 - Pedidos de cancelamento ("cancelar", "cancela", "desisto", "não quero mais", "parar", "quero
-  cancelar o pedido", "chega"...) são reconhecidos pelo Worker, antes do Gemini. Durante a triagem,
-  o bot confirma o cancelamento, apaga a conversa e não cria pedido; o contato não entra em
-  silêncio. Durante o silêncio de um pedido já encerrado, o pedido fica marcado em
-  `pedidos.cancelado_em` e a conversa é apagada. A frase inteira precisa ser o pedido:
+  cancelar o pedido", "chega"...) são reconhecidos pelo Worker, antes do Gemini. Antes de cancelar,
+  o bot pede confirmação com os botões **Sim, cancelar** e **Não, manter pedido**; a conversa não
+  muda até o clique. "Sim, cancelar" vale por 30 minutos (o id do botão leva o instante da
+  pergunta). "Não, manter pedido" repete a última pergunta da triagem ou avisa que o pedido
+  continua com a equipe. Confirmado durante a triagem, o bot apaga a conversa e não cria pedido; o
+  contato não entra em silêncio. Durante o silêncio de um pedido já encerrado, o pedido fica marcado
+  em `pedidos.cancelado_em` e a conversa é apagada. A frase inteira precisa ser o pedido:
   "para uma prensa" ou "não quero" sozinhos não cancelam.
 - A pergunta do tipo de serviço vai com reply buttons: **Fabricação**, **Reforma/Manutenção**
   (gravado como `reforma`) e **Não sei**. O serviço clicado é gravado pelo Worker. Se o cliente
@@ -35,7 +38,9 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   o bot pede esclarecimento uma vez, sem gravar a resposta. Se a resposta continuar sem sentido,
   o dado fica "não informado", não é perguntado de novo e o Worker consulta o Gemini outra vez
   para seguir com a próxima pergunta. O controle fica em `conversas.esclarecimentos` e
-  `conversas.sem_resposta`.
+  `conversas.sem_resposta`. O Worker reforça essa regra para números soltos, mesmo que o Gemini os
+  aceite: só números como aplicação ou problema ("123"), ou prazo só com número, sem unidade nem
+  data ("213"), pedem esclarecimento (no prazo, a unidade: dias, semanas ou meses).
 - Ofensas e provocações não contam como pedido de atendente: o bot pede respeito e continua a
   triagem. `handoffRequested` vale só para pedido claro de falar com uma pessoa, preço, reclamação
   ou urgência crítica. Respostas curtas ("não", "sei lá", "n sei", "porque") nunca recebem pedido
@@ -83,6 +88,48 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   Os logs mostram só os quatro últimos dígitos do contato.
 - Um cron diário (`17 6 * * *`, UTC) apaga conversas e identificadores com mais de sete dias.
 
+## Painel comercial (Supabase)
+
+Quando a triagem termina, o pedido vira uma solicitação de origem `whatsapp` no painel, pelas
+funções da migração `supabase/migrations/202609010009_integracao_whatsapp.sql` (instruções em
+`docs/whatsapp-supabase.md`). O aviso por e-mail para a equipe sai pela fila de notificações já
+existente, sem código novo.
+
+- **Empresa:** o Gemini devolve no campo `company` a empresa que o cliente informar em qualquer
+  mensagem. Se ela ainda faltar quando a triagem fica pronta, o bot pergunta uma única vez "se quiser,
+  me diga o nome da empresa". A resposta a essa pergunta encerra a triagem e vale como empresa,
+  mesmo que o Gemini não a reconheça como nome (sem "é a", "sou da"... no começo, até 160
+  caracteres e com pelo menos uma letra). Recusas ("não", "prefiro não informar", "pessoa
+  física"...), pedido de atendente e correção de um dado não viram empresa; não há insistência.
+  Pedido de atendente durante a triagem encerra sem perguntar.
+- **Nome:** o nome do perfil do WhatsApp (`contacts[].profile.name`). Com menos de 2 letras ou
+  números (vazio, uma letra, só emojis), vale "Cliente WhatsApp".
+- **Descrição:** triagem no formato do site, com "Solicitação recebida pelo WhatsApp" na primeira
+  linha (ela aparece no e-mail da equipe).
+- **Fila:** o D1 é a fonte do pedido (`pedidos.envio_estado`). A primeira tentativa acontece logo
+  depois da mensagem de encerramento. Se falhar, o cron de 5 minutos tenta de novo com espera de
+  5 min, 15 min, 45 min... até 3 h, sempre com a mesma `referencia`, então repetir não duplica.
+  Recusa de dados pelo banco ou 24 h sem sucesso desde o início das tentativas (`envio_desde`)
+  marcam `falhou` (log `whatsapp_supabase_desistiu`).
+  Segredo recusado é tratado como erro de configuração: o pedido espera na fila
+  (log `whatsapp_supabase_nao_autorizado`).
+- **Observações** do menu pós-encerramento vão para a linha do tempo da solicitação depois que ela
+  existir. **Cancelamento** durante o silêncio vai para o painel (o banco só muda o status se ainda
+  for `novo`); pedido cancelado antes de chegar ao painel fica `cancelado` e não é enviado.
+- Pedidos anteriores à migração D1 `0006_envio_supabase.sql` ficam `ignorado` e não são enviados.
+
+Consulta da fila:
+
+```powershell
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select id, envio_estado, envio_tentativas, envio_erro, datetime(envio_proxima_em / 1000, 'unixepoch', '-3 hours') as proxima, solicitacao_id from pedidos order by id desc limit 20"
+```
+
+Para reenviar um pedido que falhou, depois de corrigir a causa:
+
+```powershell
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "update pedidos set envio_estado = 'pendente', envio_tentativas = 0, envio_desde = cast(strftime('%s', 'now') as integer) * 1000, envio_proxima_em = 0 where id = <ID> and envio_estado = 'falhou'"
+```
+
 ## Armazenamento: D1
 
 | Opção | Avaliação |
@@ -118,7 +165,8 @@ node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "d
 
 ## Configuração
 
-Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL` e `WHATSAPP_GRAPH_VERSION`.
+Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL`, `WHATSAPP_GRAPH_VERSION` e
+`SUPABASE_URL` (o Worker só aceita o projeto de homologação `zutnvrnsahmwuvlhhcuy`).
 
 Secrets, cadastrados com `wrangler secret put`:
 
@@ -130,6 +178,10 @@ Secrets, cadastrados com `wrangler secret put`:
 | `WHATSAPP_PHONE_NUMBER_ID` | Identificador do número em WhatsApp → Configuração da API |
 | `GEMINI_API_KEY` | Google AI Studio |
 | `WHATSAPP_ALLOWED_NUMBERS` | Opcional. Números autorizados, separados por vírgula. Sem ele, o bot responde a qualquer número |
+| `SUPABASE_PUBLISHABLE_KEY` | Chave publishable (`sb_publishable_...`) do projeto de homologação, a mesma do site |
+| `SUPABASE_WHATSAPP_SECRET` | Segredo do WhatsApp, gerado pelo passo 3 de `docs/whatsapp-supabase.md`; só o hash fica no banco |
+
+Sem os dois secrets do Supabase, o atendimento funciona normalmente e os pedidos esperam na fila.
 
 Sem `WHATSAPP_VERIFY_TOKEN`, a verificação responde `403`. Sem os demais secrets obrigatórios,
 o `POST` responde `503` e nada é processado.
