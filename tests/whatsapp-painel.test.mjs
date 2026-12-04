@@ -169,3 +169,13 @@ test('atendimentos: exige sessão e repassa a lista do Worker', async (t) => {
   assert.deepEqual([r.status, await r.json()], [200, lista]);
   conferirAssinatura(chamadas[0], 'GET', '/painel/atendimentos');
 });
+
+test('fim da janela de 24 horas aparece com o dia: hoje, amanhã ou a data', async () => {
+  const { fimDaJanela } = await import(await source('../app/lib/whatsapp-janela.ts'));
+  const agora = new Date(2026, 11, 4, 14, 40).getTime();
+  assert.equal(fimDaJanela(new Date(2026, 11, 4, 22, 5).getTime(), agora), 'hoje, 22:05');
+  assert.equal(fimDaJanela(new Date(2026, 11, 5, 14, 33).getTime(), agora), 'amanhã, 14:33');
+  assert.equal(fimDaJanela(new Date(2026, 11, 6, 9, 0).getTime(), agora), '06/12, 09:00');
+  // Virada do ano: 31/12 para 01/01 continua "amanhã".
+  assert.equal(fimDaJanela(new Date(2027, 0, 1, 8, 0).getTime(), new Date(2026, 11, 31, 20, 0).getTime()), 'amanhã, 08:00');
+});

@@ -7,6 +7,7 @@ import type {
   MensagemWhatsapp,
   ModoAtendimento,
 } from '../lib/whatsapp-worker';
+import { fimDaJanela } from '../lib/whatsapp-janela';
 
 // Com a aba aberta e a janela do navegador visível, a conversa é consultada a cada 5 segundos.
 // Com outra aba aberta, a cada 30 segundos, só para o aviso de "aguardando atendente".
@@ -37,7 +38,6 @@ const formatoDataHora = new Intl.DateTimeFormat('pt-BR', {
   hour: '2-digit',
   minute: '2-digit',
 });
-const formatoHora = new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
 function autorLabel(mensagem: MensagemWhatsapp) {
   if (mensagem.autor === 'cliente') return 'Cliente';
@@ -288,8 +288,8 @@ export function WhatsappConversation({
               <label htmlFor="mensagem-atendente">
                 Mensagem para o cliente
                 <small>
-                  {janelaAberta && conversa.janelaAbertaAte
-                    ? `Janela de 24 horas aberta até ${formatoHora.format(conversa.janelaAbertaAte)}.`
+                  {janelaAberta && conversa.janelaAbertaAte && agora !== null
+                    ? `Janela de 24 horas aberta até ${fimDaJanela(conversa.janelaAbertaAte, agora)}.`
                     : 'Janela de 24 horas fechada: a Meta só permite responder depois que o cliente escrever de novo.'}
                 </small>
               </label>
