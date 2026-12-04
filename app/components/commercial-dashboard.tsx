@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { commercialStatusLabels, funnelStatuses } from '../lib/commercial-status';
 import type { Solicitacao } from '../lib/supabase-dashboard';
+import { formatBrazilPhone } from '../lib/phone';
 import { OriginBadge } from './origin-badge';
 import { SystemSidebar } from './system-sidebar';
 
@@ -133,6 +134,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
       <SystemSidebar adminEmail={adminEmail} />
 
       <section className="workspace" id="inicio">
+        <span id="conteudo" className="skip-target" tabIndex={-1} />
         <header className="topbar">
           <div>
             <p className="eyebrow">WG Hidráulica</p>
@@ -175,7 +177,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
                       <OriginBadge origem={item.origem} />
                     </div>
                     <p>{item.descricao}</p>
-                    <small>{item.cliente_nome} · {item.whatsapp} · {formatDate(item.criado_em)}</small>
+                    <small>{item.cliente_nome} · {formatBrazilPhone(item.whatsapp)} · {formatDate(item.criado_em)}</small>
                   </div>
                   <div className="opportunity-actions">
                     <Link href={`/sistema/solicitacoes/${item.id}`}>Ver detalhes →</Link>

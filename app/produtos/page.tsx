@@ -1,5 +1,7 @@
 import { PageHero, PublicFooter, PublicHeader } from '../components/public-shell';
 
+export const metadata = { title: 'Produtos e serviços' };
+
 const catalog: [string, string | null, string][] = [
   ['Cilindro agrícola', '/images/cards/card_cilindros-azuis.webp', 'Cilindros hidráulicos azuis prontos, pendurados em suporte'],
   ['Cilindro industrial', '/images/cards/card_cabecote-montado.webp', 'Cabeçote de cilindro aparafusado com haste cromada'],

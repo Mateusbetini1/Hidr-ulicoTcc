@@ -15,7 +15,8 @@ const domainUrl = await source('../app/lib/commercial-triage.ts', { './character
 const domain = await import(domainUrl);
 const actionUrl = await source('../app/lib/turnstile-action.ts');
 const verifyUrl = await source('../app/lib/verify-quote-challenge.ts', { './turnstile-action': actionUrl });
-const replacements = { '../../lib/commercial-triage': domainUrl, '../../lib/character-count': countUrl, '../../lib/verify-quote-challenge': verifyUrl, 'next/server': import.meta.resolve('next/server.js') };
+const phoneUrl = await source('../app/lib/phone.ts');
+const replacements = { '../../lib/commercial-triage': domainUrl, '../../lib/character-count': countUrl, '../../lib/verify-quote-challenge': verifyUrl, '../../lib/phone': phoneUrl, 'next/server': import.meta.resolve('next/server.js') };
 const submit = await import(await source('../app/api/solicitacoes/route.ts', replacements));
 const ai = await import(await source('../app/api/triagem/route.ts', replacements));
 const chatbot = await import(await source('../app/api/chatbot/route.ts', replacements));
@@ -78,7 +79,7 @@ test('cadastro exige Turnstile válido, rejeita reutilização e falha sem grava
     return Response.json('test-id');
   });
   assert.deepEqual(await submit.GET().json(), { siteKey: env.TURNSTILE_SITE_KEY });
-  const valid = { name: 'Cliente Teste', phone: '00000000000', request: 'Dois cilindros com vazamento' };
+  const valid = { name: 'Cliente Teste', phone: '14991234567', request: 'Dois cilindros com vazamento' };
   const post = (turnstileToken) => submit.POST(request({ ...valid, turnstileToken, p_segredo: 'ignorado' }));
   assert.equal((await post()).status, 400);
   assert.equal((await post('x'.repeat(2049))).status, 400);
@@ -112,9 +113,9 @@ test('contratos HTTP sem chamadas externas', async () => {
     process.env.SUPABASE_QUOTE_SECRET = 'a'.repeat(64);
     process.env.TURNSTILE_SECRET_KEY = 'test';
     process.env.TURNSTILE_HOSTNAME = 'localhost';
-    const valid = { name: 'Cliente Teste', phone: '00000000000', request: 'Dois cilindros com vazamento', triage: domain.emptyTriage, confirmed: true, turnstileToken: 'test-token' };
+    const valid = { name: 'Cliente Teste', phone: '14991234567', request: 'Dois cilindros com vazamento', triage: domain.emptyTriage, confirmed: true, turnstileToken: 'test-token' };
     assert.equal((await submit.POST(request({ ...valid, confirmed: false }))).status, 400);
-    const direct = { name: valid.name, phone: '+55 (11) 00000-0000', request: valid.request, turnstileToken: 'other-test-token' };
+    const direct = { name: valid.name, phone: '+55 (11) 91234-5678', request: valid.request, turnstileToken: 'other-test-token' };
     for (const [input, message] of [
       [{ name: 'x'.repeat(121) }, /nome/],
       [{ name: '🔧' }, /nome/],
@@ -122,6 +123,10 @@ test('contratos HTTP sem chamadas externas', async () => {
       [{ company: {} }, /empresa/],
       [{ phone: '99999---' }, /WhatsApp/],
       [{ phone: 'fone-99999999' }, /WhatsApp/],
+      [{ phone: '1321321321321312312312361298' }, /WhatsApp/],
+      [{ phone: '(00) 91234-5678' }, /WhatsApp/],
+      [{ phone: '(14) 81234-5678' }, /WhatsApp/],
+      [{ phone: '(14) 9123-456' }, /WhatsApp/],
       [{ email: 'cliente@' }, /e-mail/],
       [{ request: 'x'.repeat(3001) }, /3\.000/],
       [{ request: '🔧'.repeat(9) }, /3\.000/],
@@ -139,7 +144,7 @@ test('contratos HTTP sem chamadas externas', async () => {
     assert.equal((await submit.POST(request({ ...direct, request: fullDescription }))).status, 201);
     assert.deepEqual(calls[1].body, {
       p_segredo: process.env.SUPABASE_QUOTE_SECRET,
-      p_nome: direct.name, p_empresa: null, p_whatsapp: direct.phone, p_email: null,
+      p_nome: direct.name, p_empresa: null, p_whatsapp: '+5511912345678', p_email: null,
       p_descricao: fullDescription, p_origem: 'site',
     });
     assert.equal((await submit.POST(request(null))).status, 400);

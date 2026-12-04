@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { useQuoteChallenge } from './quote-challenge';
 import { emptyTriage, parseTriage, pendingFields, serviceLabels, triageDescription, type Triage } from '../lib/commercial-triage';
+import { maskBrazilPhone } from '../lib/phone';
 
 export function CommercialTriage() {
   const [step, setStep] = useState(1);
@@ -80,7 +81,7 @@ export function CommercialTriage() {
       <fieldset><legend>Como podemos falar com você?</legend>{([
         ['name', 'Nome', 'text', 120, true], ['company', 'Empresa', 'text', 160, false],
         ['phone', 'WhatsApp', 'tel', 30, true], ['email', 'E-mail', 'email', 180, false],
-      ] as const).map(([key,label,type,max,required]) => <label key={key}>{label}{required ? ' *' : ' (opcional)'}<input type={type} value={contact[key]} maxLength={max} minLength={key === 'phone' ? 8 : key === 'name' ? 2 : undefined} required={required} onChange={e => setContact({ ...contact, [key]: e.target.value })} /></label>)}</fieldset>
+      ] as const).map(([key,label,type,max,required]) => <label key={key}>{label}{required ? ' *' : ' (opcional)'}<input type={type} value={contact[key]} maxLength={key === 'phone' ? 15 : max} minLength={key === 'phone' ? 14 : key === 'name' ? 2 : undefined} inputMode={key === 'phone' ? 'tel' : undefined} placeholder={key === 'phone' ? '(14) 99999-9999' : undefined} required={required} onChange={e => setContact({ ...contact, [key]: key === 'phone' ? maskBrazilPhone(e.target.value) : e.target.value })} /></label>)}</fieldset>
       <label className="triage-confirm"><input type="checkbox" required />Revisei os dados e quero encaminhá-los à equipe para retorno sobre esta solicitação.</label>
       <p className="triage-hint">Preço, compatibilidade e prazo de entrega serão definidos após avaliação. Nenhuma reunião será agendada neste envio.</p>
       <details><summary>Ver texto que será enviado</summary><pre>{triageDescription(description, data)}</pre></details>

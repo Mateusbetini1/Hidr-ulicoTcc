@@ -3,6 +3,8 @@ import Link from 'next/link';
 
 export function PublicHeader() {
   return (
+    <>
+    <a className="skip-link" href="#conteudo">Pular para o conteúdo</a>
     <header className="public-header">
       <Link className="public-logo" href="/" aria-label="WG Hidráulica, início">
         <Image src="/logo-wg.png" alt="WG Hidráulica" width={1000} height={311} priority />
@@ -16,6 +18,8 @@ export function PublicHeader() {
       </nav>
       <Link className="quote-link" href="/contato">Solicitar orçamento</Link>
     </header>
+    <span id="conteudo" className="skip-target" tabIndex={-1} />
+    </>
   );
 }
 

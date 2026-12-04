@@ -1,6 +1,8 @@
 import Image from 'next/image';
 import Link from 'next/link';
 
+export const metadata = { title: 'Entrar' };
+
 const messages: Record<string, string> = {
   credenciais: 'E-mail ou senha inválidos.',
   'nao-autorizado': 'Esta conta não está autorizada a acessar o painel.',

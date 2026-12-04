@@ -11,6 +11,7 @@ import {
   triageDescription,
   type Triage,
 } from '../lib/commercial-triage';
+import { maskBrazilPhone } from '../lib/phone';
 
 type Message = { role: 'assistant' | 'user'; content: string };
 
@@ -122,7 +123,7 @@ export function CommercialChatbot() {
       <fieldset><legend>Como a equipe pode falar com você?</legend>{([
         ['name', 'Nome', 'text', 120, true], ['company', 'Empresa', 'text', 160, false],
         ['phone', 'WhatsApp', 'tel', 30, true], ['email', 'E-mail', 'email', 180, false],
-      ] as const).map(([key, label, type, max, required]) => <label key={key}>{label}{required ? ' *' : ' (opcional)'}<input type={type} value={contact[key]} maxLength={max} minLength={key === 'phone' ? 8 : key === 'name' ? 2 : undefined} required={required} onChange={event => setContact({ ...contact, [key]: event.target.value })} /></label>)}</fieldset>
+      ] as const).map(([key, label, type, max, required]) => <label key={key}>{label}{required ? ' *' : ' (opcional)'}<input type={type} value={contact[key]} maxLength={key === 'phone' ? 15 : max} minLength={key === 'phone' ? 14 : key === 'name' ? 2 : undefined} inputMode={key === 'phone' ? 'tel' : undefined} placeholder={key === 'phone' ? '(14) 99999-9999' : undefined} required={required} onChange={event => setContact({ ...contact, [key]: key === 'phone' ? maskBrazilPhone(event.target.value) : event.target.value })} /></label>)}</fieldset>
       <label className="triage-confirm"><input type="checkbox" required />Revisei os dados e autorizo o encaminhamento desta solicitação à equipe WG.</label>
       <details><summary>Ver texto que será enviado</summary><pre>{triageDescription(description, triage)}</pre></details>
       <label className="quote-honeypot" aria-hidden="true">Site<input tabIndex={-1} autoComplete="off" value={contact.website} onChange={event => setContact({ ...contact, website: event.target.value })} /></label>

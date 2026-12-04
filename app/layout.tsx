@@ -6,7 +6,10 @@ const geist = Geist({ variable: '--font-geist', subsets: ['latin'] });
 
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.SITE_ORIGIN ?? 'http://localhost:3000'),
-  title: 'Central Comercial | WG Hidráulica',
+  title: {
+    default: 'WG Hidráulica | Cilindros hidráulicos sob medida',
+    template: '%s | WG Hidráulica',
+  },
   description: 'Sistema web empresarial integrado aos processos comerciais da WG Hidráulica.',
   openGraph: {
     title: 'WG Hidráulica',
