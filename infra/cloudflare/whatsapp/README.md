@@ -24,6 +24,13 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   contato não entra em silêncio. Durante o silêncio de um pedido já encerrado, o pedido fica marcado
   em `pedidos.cancelado_em` e a conversa é apagada. A frase inteira precisa ser o pedido:
   "para uma prensa" ou "não quero" sozinhos não cancelam.
+- Pedidos de atendente durante a triagem ("atendente", "humano", "quero um vendedor", "quero falar
+  com alguém", "falar com uma pessoa", "me passa para um atendente"...) também são reconhecidos pelo
+  Worker, sem consultar o Gemini, para funcionar mesmo com o Gemini fora do ar. Encerram como o
+  `handoffRequested` do Gemini (log `whatsapp_atendente_pedido_no_codigo`). A frase inteira precisa
+  ser o pedido, com no máximo saudação, "por favor" e "aí"; "pessoa", "alguém" e "comercial" só valem
+  depois de um pedido ("falar com", "quero", "me passa para"). Frases com mais conteúdo ("quero falar
+  com um atendente sobre o preço") seguem para o Gemini, que também marca o pedido.
 - A pergunta do tipo de serviço vai com reply buttons: **Fabricação**, **Reforma/Manutenção**
   (gravado como `reforma`) e **Não sei**. O serviço clicado é gravado pelo Worker. Se o cliente
   responder algo vago, como "não", os botões são reenviados uma vez; se continuar vago, o serviço
@@ -46,7 +53,11 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   ou urgência crítica. Respostas curtas ("não", "sei lá", "n sei", "porque") nunca recebem pedido
   de respeito; se o Gemini errar nisso, o Worker remove essa frase antes de enviar.
 - Se o Gemini falhar (timeout de 8 s, 429, 5xx ou resposta fora do formato), o Worker tenta mais
-  uma vez, com até 8 s, quando a nova tentativa cabe no prazo (veja "Limites do plano Free"). Se falhar de novo, o cliente recebe a mensagem de indisponibilidade,
+  uma vez, com até 8 s, quando a nova tentativa cabe no prazo (veja "Limites do plano Free"). Depois
+  de timeout, 429 ou 5xx, a nova tentativa usa o modelo reserva `GEMINI_RESERVA_MODEL`
+  (`gemini-3.1-flash-lite`), que tem capacidade e cota próprias e devolve a mesma saída estruturada;
+  resposta fora do formato repete o modelo principal. O log `whatsapp_gemini_nova_tentativa` traz o
+  modelo usado; reserva inexistente (404) gera `whatsapp_gemini_reserva_inexistente`. Se falhar de novo, o cliente recebe a mensagem de indisponibilidade,
   mas o que ele escreveu fica no histórico e segue junto com a próxima mensagem. Campos longos
   demais são cortados no limite, sem descartar a resposta.
 - Quando o cliente diz, de qualquer forma, que não sabe ou não tem a informação ("nem ideia",
@@ -113,6 +124,10 @@ Comportamento:
   "Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui." e o resumo; depois
   desse envio, a conversa fica `aguardando`. A solicitação vai ao painel como antes. Desligado
   (padrão), o pedido de atendente continua como era e o bot não pausa sozinho.
+- Com a chave ligada, um pedido de atendente reconhecido pelo Worker nas 24 horas depois do
+  encerramento também deixa a conversa `aguardando`, com o mesmo texto (sem repetir o resumo), em
+  vez de virar complemento; o menu e a mensagem pendente são descartados. Desligado, continua como
+  complemento ou menu.
 - Ainda com a chave ligada, o cliente que escreve enquanto a conversa está `aguardando` recebe
   "Um atendente já foi avisado e vai responder por aqui.", no máximo uma vez a cada 2 horas por
   número (`atendimentos.cortesia_enviada_em`); a mensagem entra no histórico. No modo `humano`,
@@ -232,7 +247,8 @@ node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "d
 
 ## Configuração
 
-Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL`, `WHATSAPP_GRAPH_VERSION`,
+Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL`, `GEMINI_RESERVA_MODEL` (modelo da
+nova tentativa depois de timeout, 429 ou 5xx; vazio, a nova tentativa usa o principal), `WHATSAPP_GRAPH_VERSION`,
 `SUPABASE_URL` (o Worker só aceita o projeto de homologação `zutnvrnsahmwuvlhhcuy`) e
 `ATENDIMENTO_HUMANO` (`desligado` ou `ligado`; veja "Atendimento humano").
 
@@ -328,7 +344,7 @@ Cada mensagem usa uma chamada ao Gemini e uma à Graph API. Quando duas mensagen
 contato chegam juntas, a que perdeu a gravação consulta o Gemini de novo com o histórico atualizado,
 até três vezes, mas só começa uma nova tentativa se tiverem passado menos de 12 s. Cada consulta ao
 Gemini tem até 8 s; uma falha (inclusive timeout, 429, 5xx ou resposta fora do formato) ganha uma
-segunda tentativa de até 8 s quando ela cabe no prazo. Todas as consultas ao Gemini de uma mensagem
+segunda tentativa de até 8 s quando ela cabe no prazo (no modelo reserva, se a falha foi de capacidade). Todas as consultas ao Gemini de uma mensagem
 terminam até 22 s depois do aviso da Meta (logs `whatsapp_gemini_sem_nova_tentativa` e
 `whatsapp_gemini_sem_prazo` quando o prazo não comporta a consulta). Com os 8 s da Graph API, o
 atendimento fica dentro dos cerca de 30 s que o `waitUntil` mantém após a resposta. O tempo de CPU por requisição é pequeno, pois o Worker passa quase todo

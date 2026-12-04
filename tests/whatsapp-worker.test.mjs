@@ -43,7 +43,8 @@ function d1() {
 }
 
 const ambiente = (extra = {}) => ({
-  DB: d1(), GEMINI_CHATBOT_MODEL: 'gemini-3.5-flash-lite', WHATSAPP_GRAPH_VERSION: 'v25.0', ...segredos, ...extra,
+  DB: d1(), GEMINI_CHATBOT_MODEL: 'gemini-3.5-flash-lite', GEMINI_RESERVA_MODEL: 'gemini-3.1-flash-lite',
+  WHATSAPP_GRAPH_VERSION: 'v25.0', ...segredos, ...extra,
 });
 
 const triagem = (extra = {}) => ({
@@ -75,7 +76,7 @@ function simularRede(t, {
   graph = () => Response.json({ messages: [{ id: `wamid.enviada.${randomUUID()}` }] }),
   supabase: responderSupabase = supabaseRespondeOk,
 } = {}) {
-  const chamadas = { gemini: [], enviadas: [], supabase: [], ordem: [] };
+  const chamadas = { gemini: [], modelos: [], enviadas: [], supabase: [], ordem: [] };
   const logs = { info: [], warn: [], error: [] };
   for (const nivel of Object.keys(logs)) t.mock.method(console, nivel, (...args) => logs[nivel].push(args));
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -84,12 +85,15 @@ function simularRede(t, {
     assert.equal(options.method, 'POST');
     const body = JSON.parse(options.body);
     if (origin === 'https://generativelanguage.googleapis.com') {
-      assert.equal(pathname, '/v1beta/models/gemini-3.5-flash-lite:generateContent');
+      // Modelo principal ou reserva (a nova tentativa depois de timeout, 429 ou 5xx).
+      const [, modelo] = /^\/v1beta\/models\/([a-z0-9.-]+):generateContent$/.exec(pathname) ?? [];
+      assert.ok(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'].includes(modelo), `modelo inesperado: ${pathname}`);
+      chamadas.modelos.push(modelo);
       assert.equal(options.headers['x-goog-api-key'], segredos.GEMINI_API_KEY);
       assert.equal(options.headers.Authorization, undefined);
       chamadas.gemini.push(body);
       chamadas.ordem.push('gemini');
-      return gemini(body, chamadas.gemini.length);
+      return gemini(body, chamadas.gemini.length, modelo);
     }
     if (origin === supabase.SUPABASE_URL) {
       const [, funcao] = /^\/rest\/v1\/rpc\/([a-z_]+)$/.exec(pathname) ?? [];
@@ -254,11 +258,11 @@ test('resposta inválida ou indisponível do Gemini, mesmo após nova tentativa,
 test('reply vazia só é aceita quando a conversa vai ser encerrada', async (t) => {
   const env = ambiente();
   const { chamadas } = simularRede(t, {
-    gemini: (body) => (/pessoa/.test(body.contents.at(-1).parts[0].text) ? respostaGemini('', { handoffRequested: true }) : respostaGemini('')),
+    gemini: (body) => (/custa/.test(body.contents.at(-1).parts[0].text) ? respostaGemini('', { handoffRequested: true }) : respostaGemini('')),
   });
   await enviarMensagem(env, 'wamid.1', 'oi');
   assert.match(chamadas.enviadas[0].texto, /não consegui responder/);
-  await enviarMensagem(env, 'wamid.2', 'quero falar com uma pessoa');
+  await enviarMensagem(env, 'wamid.2', 'quanto custa?');
   assert.match(chamadas.enviadas[1].texto, /^Certo! Vou encaminhar sua conversa/);
   assert.notEqual(env.DB.linhas('conversas')[0].encerrada_em, null);
 });
@@ -282,7 +286,7 @@ for (const [sinal, extra] of [['readyForReview', { readyForReview: true }], ['ha
       // A reply do Gemini no encerramento é uma pergunta: ela não pode ser enviada.
       gemini: (_, n) => (n <= rodadas ? respostaGemini('Pode me dizer qual é o prazo?', extra) : respostaGemini('Olá de novo! Qual serviço você precisa?')),
     });
-    await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
+    await enviarMensagem(env, 'wamid.1', 'Quanto custa o conserto?');
     if (rodadas === 2) {
       assert.equal(chamadas.enviadas[0].texto, perguntaEmpresa);
       assert.equal(env.DB.linhas('conversas')[0].encerrada_em, null);
@@ -587,7 +591,7 @@ test('conversa gravada antes da correção, com nao_sei nos campos livres, é li
     .bind(numero, JSON.stringify([{ role: 'user', content: 'oi' }, { role: 'assistant', content: 'Qual serviço?' }]),
       JSON.stringify(triagem({ servico: 'nao_sei', aplicacao: 'nao_sei', medidas: 'nao_sei', problema: 'nao_sei' })), agora).run();
   const { chamadas } = simularRede(t, { gemini: () => respostaGemini('', { handoffRequested: true, triage: triagem({ servico: 'nao_sei', aplicacao: 'nao_sei' }) }) });
-  await enviarMensagem(env, 'wamid.1', 'quero falar com alguém');
+  await enviarMensagem(env, 'wamid.1', 'quanto custa?');
   assert.match(chamadas.gemini[0].systemInstruction.parts[0].text, /"aplicacao":"","quantidade":"","medidas":"","problema":""/);
   // Sem nenhum dado real, o pedido de atendente encerra sem resumo.
   assert.equal(chamadas.enviadas[0].texto, 'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.');
@@ -597,6 +601,13 @@ test('conversa gravada antes da correção, com nao_sei nos campos livres, é li
 const triagemFechada = triagem({ aplicacao: 'Prensa', quantidade: '2', medidas: 'Haste 50 mm', problema: 'Vazamento', prazoDesejado: '15 dias' });
 const clique = (id, botao) => ({ id, from: numero, type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: botao, title: 'x' } } });
 const clicar = (env, id, botao) => postar(env, avisoDeMensagens([clique(id, botao)])).concluir();
+// A pergunta do serviço sai com os três botões, como na triagem normal.
+function assertBotoesDeServico(enviada) {
+  assert.equal(enviada.tipo, 'interactive', 'pergunta do serviço com botões');
+  assert.deepEqual(enviada.corpo.interactive.action.buttons.map((b) => [b.reply.id, b.reply.title]), [
+    ['servico_fabricacao', 'Fabricação'], ['servico_reforma', 'Reforma/Manutenção'], ['servico_nao_sei', 'Não sei'],
+  ]);
+}
 // Pedido de cancelamento digitado: o bot confirma com dois botões, e o clique em "Sim, cancelar" cancela.
 async function cancelarConfirmando(env, chamadas, id, frase) {
   await enviarMensagem(env, id, frase);
@@ -610,8 +621,8 @@ async function cancelarConfirmando(env, chamadas, id, frase) {
 const perguntaEmpresa = 'Antes de encaminhar: se quiser, me diga o nome da empresa. Se preferir não informar, é só responder "não".';
 const redesDosCenarios = new WeakMap();
 
-function cenarioEncerrado(t) {
-  const env = ambiente();
+function cenarioEncerrado(t, extra = {}) {
+  const env = ambiente(extra);
   let agora = Date.UTC(2026, 10, 29, 11, 0);
   t.mock.method(Date, 'now', () => agora);
   const rede = simularRede(t, { gemini: () => respostaGemini('', { readyForReview: true, triage: triagemFechada }) });
@@ -742,6 +753,7 @@ test('Nova solicitação mantém o pedido anterior e começa uma triagem nova', 
   await enviarMensagem(env, 'wamid.3', 'complemento do primeiro pedido');
   await clicar(env, 'wamid.4', 'nova_solicitacao');
   assert.equal(chamadas.enviadas.at(-1).texto, 'Certo! Vamos começar uma nova solicitação. Qual serviço você precisa para o seu cilindro hidráulico?');
+  assertBotoesDeServico(chamadas.enviadas.at(-1));
   assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_nova_solicitacao'));
   const [conversa] = env.DB.linhas('conversas');
   assert.equal(conversa.encerrada_em, null);
@@ -858,6 +870,7 @@ test('"reiniciar" durante o silêncio também começa uma nova solicitação', a
   await encerrar(env);
   await enviarMensagem(env, 'wamid.2', 'reiniciar');
   assert.match(chamadas.enviadas.at(-1).texto, /^Certo! Vamos começar uma nova solicitação/);
+  assertBotoesDeServico(chamadas.enviadas.at(-1));
   assert.equal(env.DB.linhas('pedidos').length, 1);
   assert.equal(env.DB.linhas('conversas')[0].encerrada_em, null);
 });
@@ -870,8 +883,29 @@ test('botão de um menu antigo, depois das 24 horas, recebe resposta coerente', 
   assert.match(chamadas.enviadas.at(-1).texto, /^Esse pedido já foi encaminhado para a equipe/);
   await clicar(env, 'wamid.3', 'nova_solicitacao');
   assert.match(chamadas.enviadas.at(-1).texto, /^Certo! Vamos começar uma nova solicitação/);
+  assertBotoesDeServico(chamadas.enviadas.at(-1));
   assert.equal(env.DB.linhas('observacoes_pedido').length, 0);
   assert.equal(chamadas.gemini.length, 1);
+});
+
+test('depois de "Nova solicitação", o botão de serviço grava o serviço e segue a triagem nova', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await encerrar(env);
+  await clicar(env, 'wamid.2', 'nova_solicitacao');
+  await clicar(env, 'wamid.3', 'servico_fabricacao');
+  assert.deepEqual(chamadas.gemini.at(-1).contents, [{ role: 'user', parts: [{ text: 'Fabricação' }] }]);
+  assert.equal(JSON.parse(env.DB.linhas('conversas')[0].triagem).servico, 'fabricacao');
+  assert.equal(chamadas.enviadas.at(-1).texto, perguntaEmpresa);
+});
+
+test('"Não, manter pedido" logo depois de "Nova solicitação" repete a pergunta do serviço com os botões', async (t) => {
+  const { env, chamadas } = cenarioEncerrado(t);
+  await encerrar(env);
+  await clicar(env, 'wamid.2', 'nova_solicitacao');
+  await enviarMensagem(env, 'wamid.3', 'cancelar');
+  await clicar(env, 'wamid.4', chamadas.enviadas.at(-1).corpo.interactive.action.buttons[1].reply.id);
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo! Vamos começar uma nova solicitação. Qual serviço você precisa para o seu cilindro hidráulico?');
+  assertBotoesDeServico(chamadas.enviadas.at(-1));
 });
 
 test('ids de botão desconhecidos não são aceitos como clique', async (t) => {
@@ -1557,7 +1591,9 @@ test('limpeza diária apaga registros com mais de sete dias', async (t) => {
 test('chaves ficam fora do código e da configuração versionada', () => {
   const config = JSON.parse(wrangler.replace(/^\s*\/\/.*$/gm, ''));
   assert.equal(config.name, 'wg-whatsapp-bot');
-  assert.deepEqual(Object.keys(config.vars).sort(), ['ATENDIMENTO_HUMANO', 'GEMINI_CHATBOT_MODEL', 'SUPABASE_URL', 'WHATSAPP_GRAPH_VERSION']);
+  assert.deepEqual(Object.keys(config.vars).sort(), ['ATENDIMENTO_HUMANO', 'GEMINI_CHATBOT_MODEL', 'GEMINI_RESERVA_MODEL', 'SUPABASE_URL', 'WHATSAPP_GRAPH_VERSION']);
+  assert.equal(config.vars.GEMINI_RESERVA_MODEL, 'gemini-3.1-flash-lite');
+  assert.notEqual(config.vars.GEMINI_RESERVA_MODEL, config.vars.GEMINI_CHATBOT_MODEL);
   // O atendimento humano começa desligado; é ligado depois do painel publicado.
   assert.equal(config.vars.ATENDIMENTO_HUMANO, 'desligado');
   assert.equal(config.vars.SUPABASE_URL, 'https://zutnvrnsahmwuvlhhcuy.supabase.co');
@@ -1885,18 +1921,18 @@ test('atendente assume enquanto o Gemini responde: a resposta do bot é descarta
   assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_resposta_descartada')[1], { contato: '***0000', modo: 'humano' });
 });
 
-test('pedido de atendente: desligado, mantém o encaminhamento; ligado, avisa e deixa a conversa aguardando atendente', async (t) => {
+test('pedido de atendente pelo Gemini (preço): desligado, mantém o encaminhamento; ligado, avisa e deixa a conversa aguardando atendente', async (t) => {
   const gemini = () => respostaGemini('', { handoffRequested: true, triage: triagem({ aplicacao: 'prensa' }) });
   const desligado = ambiente({ ...supabase });
   simularRede(t, { gemini });
-  await enviarMensagem(desligado, 'wamid.1', 'quero falar com uma pessoa');
+  await enviarMensagem(desligado, 'wamid.1', 'quanto custa a reforma da prensa?');
   assert.match(historico(desligado).at(-1).texto, /^Certo! Vou encaminhar sua conversa/);
   assert.equal(atendimentoDe(desligado).modo, 'bot');
   t.mock.restoreAll();
 
   const env = ambiente({ ...supabase, ATENDIMENTO_HUMANO: 'ligado' });
   const { chamadas } = simularRede(t, { gemini });
-  await enviarMensagem(env, 'wamid.1', 'quero falar com uma pessoa');
+  await enviarMensagem(env, 'wamid.1', 'quanto custa a reforma da prensa?');
   assert.equal(chamadas.enviadas.length, 1);
   assert.equal(chamadas.enviadas[0].texto, [
     'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.', '',
@@ -1920,6 +1956,104 @@ test('pedido de atendente: desligado, mantém o encaminhamento; ligado, avisa e 
   assert.deepEqual(historico(env).slice(-2).map((l) => [l.autor, l.texto]), [
     ['cliente', 'alô?'], ['bot', 'Um atendente já foi avisado e vai responder por aqui.'],
   ]);
+});
+
+// Pedido de atendente reconhecido no código, antes do Gemini: funciona com o Gemini fora do ar (503).
+const geminiForaDoAr = () => Response.json({ error: { code: 503, status: 'UNAVAILABLE' } }, { status: 503 });
+
+test('pedido de atendente no meio da triagem encerra sem o Gemini: ligado, aguardando atendente; desligado, encaminhamento antigo', async (t) => {
+  const iniciarTriagem = (env) => env.DB.prepare('insert into conversas (numero, mensagens, triagem, atualizada_em) values (?, ?, ?, ?)')
+    .bind(numero, JSON.stringify([{ role: 'user', content: 'reforma de cilindro de prensa' }, { role: 'assistant', content: 'Quantos cilindros são?' }]),
+      JSON.stringify(triagem({ aplicacao: 'prensa' })), Date.now()).run();
+
+  const env = ambiente({ ...supabase, ATENDIMENTO_HUMANO: 'ligado' });
+  await iniciarTriagem(env);
+  const { chamadas, logs } = simularRede(t, { gemini: geminiForaDoAr });
+  await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
+  assert.equal(chamadas.gemini.length, 0, 'o Gemini não é consultado');
+  assert.equal(chamadas.enviadas[0].texto, [
+    'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.', '',
+    'Resumo do que você me contou:', '• Serviço: Reforma', '• Aplicação: prensa', '• Quantidade: não informado',
+    '• Medidas: não informado', '• Problema: não informado', '• Prazo desejado: não informado',
+  ].join('\n'));
+  assert.deepEqual(chamadas.ordem, ['whatsapp', 'supabase:criar_solicitacao_whatsapp']);
+  assert.equal(atendimentoDe(env).modo, 'aguardando');
+  assert.deepEqual(historico(env).map((l) => l.autor), ['cliente', 'bot', 'sistema']);
+  const [pedido] = env.DB.linhas('pedidos');
+  assert.equal(pedido.pediu_atendente, 1);
+  assert.equal(pedido.solicitacao_id, idDaSolicitacao);
+  assert.deepEqual(JSON.parse(pedido.mensagens).at(-2), { role: 'user', content: 'Quero falar com um atendente' });
+  assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_atendente_pedido_no_codigo'));
+  // Depois disso, o cliente recebe só a cortesia.
+  await enviarMensagem(env, 'wamid.2', 'alô?');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Um atendente já foi avisado e vai responder por aqui.');
+  t.mock.restoreAll();
+
+  const desligado = ambiente({ ...supabase });
+  await iniciarTriagem(desligado);
+  const rede = simularRede(t, { gemini: geminiForaDoAr });
+  await enviarMensagem(desligado, 'wamid.1', 'ATENDENTE!');
+  assert.equal(rede.chamadas.gemini.length, 0);
+  assert.match(rede.chamadas.enviadas[0].texto, /^Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica/);
+  assert.match(rede.chamadas.enviadas[0].texto, /• Aplicação: prensa/);
+  assert.equal(atendimentoDe(desligado).modo, 'bot');
+  assert.notEqual(desligado.DB.linhas('conversas')[0].encerrada_em, null);
+});
+
+test('pedido de atendente no código: só a frase inteira vale; menções a atendente no meio de outra frase seguem para o Gemini', async (t) => {
+  const pedidos = [
+    'Quero falar com um atendente', 'ATENDENTE', 'atendente?', 'Humano', 'quero falar com alguem', 'Quero falar com alguém',
+    'falar com uma pessoa', 'quero um vendedor', 'Boa tarde, gostaria de falar com um atendente, por favor',
+    'pode me passar para um atendente?', 'tem como falar com uma pessoa de verdade?', 'Posso falar com alguém da equipe?',
+    'Falar com o comercial', 'me transfere pra um humano', 'preciso de um atendente urgente',
+  ];
+  const outras = [
+    'o atendente já me ligou', 'não quero falar com atendente', 'uma pessoa', 'pessoa física', 'alguém', 'tem alguém aí?',
+    'quero atendimento', 'quero falar com um atendente sobre o preço da haste', 'falei com o atendente ontem', 'é para uso humano',
+  ];
+  for (const [frase, reconhecida] of [...pedidos.map((f) => [f, true]), ...outras.map((f) => [f, false])]) {
+    const env = ambiente();
+    const { chamadas } = simularRede(t, { gemini: geminiForaDoAr });
+    await enviarMensagem(env, 'wamid.1', frase);
+    if (reconhecida) {
+      assert.equal(chamadas.gemini.length, 0, `"${frase}" é pedido de atendente`);
+      assert.match(chamadas.enviadas[0].texto, /^Certo! Vou encaminhar sua conversa/, frase);
+    } else {
+      assert.ok(chamadas.gemini.length > 0, `"${frase}" segue para o Gemini`);
+    }
+    t.mock.restoreAll();
+  }
+});
+
+test('pedido de atendente nas 24 horas depois do encerramento: ligado, aguarda atendente em vez de virar complemento; desligado, como hoje', async (t) => {
+  const { env, chamadas, logs } = cenarioEncerrado(t, { ATENDIMENTO_HUMANO: 'ligado' });
+  await encerrar(env);
+  // Uma mensagem abre o menu e fica pendente; em seguida, o pedido de atendente.
+  await enviarMensagem(env, 'wamid.2', 'são 3 cilindros');
+  assert.equal(chamadas.enviadas.at(-1).tipo, 'interactive');
+  const consultas = chamadas.gemini.length;
+  await enviarMensagem(env, 'wamid.3', 'Quero falar com um atendente');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.');
+  assert.equal(chamadas.gemini.length, consultas, 'o Gemini não é consultado');
+  assert.equal(atendimentoDe(env).modo, 'aguardando');
+  assert.equal(historico(env).at(-1).autor, 'sistema');
+  assert.equal(env.DB.linhas('observacoes_pedido').length, 0, 'não vira complemento');
+  const [conversa] = env.DB.linhas('conversas');
+  assert.equal(conversa.etapa, null);
+  assert.equal(conversa.complemento_pendente, null, 'a mensagem pendente do menu é descartada');
+  assert.notEqual(conversa.encerrada_em, null, 'o pedido continua encerrado');
+  assert.ok(logs.info.some(([evento, dados]) => evento === 'whatsapp_atendente_pedido_no_codigo' && dados.aposEncerramento));
+  // Enquanto aguarda, só a cortesia.
+  await enviarMensagem(env, 'wamid.4', 'alô?');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Um atendente já foi avisado e vai responder por aqui.');
+  t.mock.restoreAll();
+
+  const desligado = cenarioEncerrado(t);
+  await encerrar(desligado.env);
+  await enviarMensagem(desligado.env, 'wamid.2', 'Quero falar com um atendente');
+  assert.equal(desligado.chamadas.enviadas.at(-1).tipo, 'interactive', 'menu do pedido, como hoje');
+  assert.equal(desligado.env.DB.linhas('conversas')[0].complemento_pendente, 'Quero falar com um atendente');
+  assert.equal(atendimentoDe(desligado.env).modo, 'bot');
 });
 
 test('aguardando atendente: cortesia no máximo a cada 2 horas, só com a chave ligada; no modo humano, nada', async (t) => {
@@ -2210,7 +2344,8 @@ test('timeout do Gemini ganha uma nova tentativa e o cliente recebe a resposta n
   assert.equal(chamadas.gemini.length, 2);
   assert.ok(sinais.every((s) => s instanceof AbortSignal), 'cada consulta tem o seu limite de tempo');
   assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Qual é a aplicação do cilindro?']);
-  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_nova_tentativa')[1], { motivo: 'gemini_indisponivel' });
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_nova_tentativa')[1], { motivo: 'gemini_indisponivel', modelo: 'gemini-3.1-flash-lite' });
+  assert.deepEqual(chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'], 'depois do timeout, a nova tentativa vai para o modelo reserva');
 });
 
 test('dois timeouts seguidos: o cliente recebe a mensagem de falha e o texto segue na próxima consulta', async (t) => {
@@ -2255,4 +2390,50 @@ test('sem prazo para outra consulta na mesma mensagem, o Gemini não é chamado 
   assert.equal(chamadas.gemini.length, 2);
   assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Pode explicar melhor a aplicação?', falhaPadrao]);
   assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_sem_prazo')[1], { decorridoMs: 20_000 });
+});
+
+// Modelo reserva: a nova tentativa depois de timeout, 429 ou 5xx vai para GEMINI_RESERVA_MODEL.
+test('503 e 429 do modelo principal: a nova tentativa vai para o modelo reserva, que responde normalmente', async (t) => {
+  for (const status of [503, 429, 500]) {
+    const env = ambiente();
+    const { chamadas, logs } = simularRede(t, {
+      gemini: (_, n, modelo) => (modelo === 'gemini-3.5-flash-lite' ? Response.json({}, { status }) : respostaGemini('Qual é a aplicação do cilindro?')),
+    });
+    await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
+    assert.deepEqual(chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'], `HTTP ${status}`);
+    assert.deepEqual(chamadas.gemini[1], chamadas.gemini[0], 'o mesmo pedido, com a mesma saída estruturada');
+    assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Qual é a aplicação do cilindro?']);
+    assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_nova_tentativa')[1], { motivo: `HTTP ${status}`, modelo: 'gemini-3.1-flash-lite' });
+    t.mock.restoreAll();
+  }
+});
+
+test('resposta fora do formato repete o modelo principal; sem reserva configurada, a nova tentativa também usa o principal', async (t) => {
+  const foraDoFormato = () => Response.json({ candidates: [{ content: { parts: [{ text: 'não é JSON' }] } }] });
+  let env = ambiente();
+  let rede = simularRede(t, { gemini: (_, n) => (n === 1 ? foraDoFormato() : respostaGemini('Qual é a aplicação do cilindro?')) });
+  await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
+  assert.deepEqual(rede.chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite']);
+  assert.equal(rede.chamadas.enviadas[0].texto, 'Qual é a aplicação do cilindro?');
+  t.mock.restoreAll();
+
+  for (const reserva of ['', 'gemini-3.5-flash-lite', 'Modelo Inválido!']) {
+    env = ambiente({ GEMINI_RESERVA_MODEL: reserva });
+    rede = simularRede(t, { gemini: (_, n) => (n === 1 ? Response.json({}, { status: 503 }) : respostaGemini('Qual é a aplicação do cilindro?')) });
+    await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
+    assert.deepEqual(rede.chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite'], `reserva "${reserva}"`);
+    assert.deepEqual(rede.logs.warn.find(([evento]) => evento === 'whatsapp_gemini_nova_tentativa')[1], { motivo: 'HTTP 503', modelo: 'gemini-3.5-flash-lite' });
+    t.mock.restoreAll();
+  }
+});
+
+test('modelo reserva inexistente (404): o cliente recebe a mensagem de falha e o log avisa', async (t) => {
+  const env = ambiente();
+  const { chamadas, logs } = simularRede(t, {
+    gemini: (_, n, modelo) => Response.json({}, { status: modelo === 'gemini-3.1-flash-lite' ? 404 : 503 }),
+  });
+  await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
+  assert.deepEqual(chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
+  assert.deepEqual(logs.error.find(([evento]) => evento === 'whatsapp_gemini_reserva_inexistente')[1], { modelo: 'gemini-3.1-flash-lite' });
 });
