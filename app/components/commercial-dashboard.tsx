@@ -4,9 +4,27 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { commercialStatusLabels, funnelStatuses } from '../lib/commercial-status';
 import type { Solicitacao } from '../lib/supabase-dashboard';
+import type { AtendimentoWhatsapp } from '../lib/whatsapp-worker';
 import { formatBrazilPhone } from '../lib/phone';
 import { OriginBadge } from './origin-badge';
 import { SystemSidebar } from './system-sidebar';
+
+// Conversas do WhatsApp aguardando atendente: consultadas a cada 30 segundos com a janela do
+// navegador visível. Uma falha nessa consulta não atrapalha o restante do painel.
+const intervaloDosAtendimentosMs = 30_000;
+
+async function fetchAtendimentos() {
+  const response = await fetch('/api/painel/atendimentos', { cache: 'no-store' });
+  if (!response.ok) return null;
+  const result = (await response.json()) as { atendimentos?: AtendimentoWhatsapp[] };
+  const porSolicitacao: Record<string, AtendimentoWhatsapp> = {};
+  for (const item of result.atendimentos ?? []) {
+    if (item.solicitacao_id) porSolicitacao[item.solicitacao_id] = item;
+  }
+  return porSolicitacao;
+}
+
+const formatoHora = new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
 async function fetchSolicitacoes() {
   const response = await fetch('/api/painel/solicitacoes', { cache: 'no-store' });
@@ -42,6 +60,31 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [atendimentos, setAtendimentos] = useState<Record<string, AtendimentoWhatsapp>>({});
+
+  useEffect(() => {
+    let cancelado = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ciclo = async () => {
+      if (document.visibilityState === 'visible') {
+        const atuais = await fetchAtendimentos().catch(() => null);
+        if (atuais && !cancelado) setAtendimentos(atuais);
+      }
+      if (!cancelado) timer = setTimeout(() => void ciclo(), intervaloDosAtendimentosMs);
+    };
+    const aoVoltar = () => {
+      if (document.visibilityState !== 'visible' || cancelado) return;
+      clearTimeout(timer);
+      void ciclo();
+    };
+    void ciclo();
+    document.addEventListener('visibilitychange', aoVoltar);
+    return () => {
+      cancelado = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', aoVoltar);
+    };
+  }, []);
 
   const loadSolicitacoes = useCallback(async () => {
     setError('');
@@ -128,6 +171,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
   }
 
   const latest = solicitacoes[0];
+  const aguardando = solicitacoes.filter((item) => atendimentos[item.id]?.modo === 'aguardando');
 
   return (
     <main className="app-shell">
@@ -157,6 +201,27 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
           </div>
         )}
 
+        {aguardando.length > 0 && (
+          <section className="attendance-alert" aria-live="polite" aria-labelledby="aguardando-titulo">
+            <h2 id="aguardando-titulo">
+              {aguardando.length === 1
+                ? '1 cliente aguardando atendente no WhatsApp'
+                : `${aguardando.length} clientes aguardando atendente no WhatsApp`}
+            </h2>
+            <ul>
+              {aguardando.map((item) => {
+                const desde = atendimentos[item.id]?.modo_desde;
+                return (
+                  <li key={item.id}>
+                    <Link href={`/sistema/solicitacoes/${item.id}?aba=conversa`}>{item.empresa || item.cliente_nome}</Link>
+                    {desde ? <span> · desde {formatoHora.format(desde)}</span> : null}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
         <section className="content-grid">
           <article className="panel" id="oportunidades">
             <div className="panel-heading">
@@ -168,19 +233,28 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
               {!loading && solicitacoes.length === 0 && (
                 <p className="dashboard-state">Nenhuma solicitação recebida ainda.</p>
               )}
-              {solicitacoes.map((item) => (
-                <article className="opportunity real-opportunity" key={item.id}>
+              {solicitacoes.map((item) => {
+                const modo = atendimentos[item.id]?.modo;
+                return (
+                <article
+                  className={`opportunity real-opportunity${modo === 'aguardando' ? ' awaiting-attendant' : ''}`}
+                  key={item.id}
+                >
                   <span className="company-mark">{initials(item.cliente_nome)}</span>
                   <div className="opportunity-copy">
                     <div className="opportunity-title">
                       <strong>{item.empresa || item.cliente_nome}</strong>
                       <OriginBadge origem={item.origem} />
+                      {modo === 'aguardando' && <span className="attendance-badge attendance-aguardando">Aguardando atendente</span>}
+                      {modo === 'humano' && <span className="attendance-badge attendance-humano">Com atendente</span>}
                     </div>
                     <p>{item.descricao}</p>
                     <small>{item.cliente_nome} · {formatBrazilPhone(item.whatsapp)} · {formatDate(item.criado_em)}</small>
                   </div>
                   <div className="opportunity-actions">
-                    <Link href={`/sistema/solicitacoes/${item.id}`}>Ver detalhes →</Link>
+                    <Link href={`/sistema/solicitacoes/${item.id}${modo ? '?aba=conversa' : ''}`}>
+                      {modo ? 'Abrir conversa →' : 'Ver detalhes →'}
+                    </Link>
                     <label className="status-control">
                       <span className="sr-only">Status de {item.cliente_nome}</span>
                       <select
@@ -196,7 +270,8 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
                     </label>
                   </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
           </article>
 

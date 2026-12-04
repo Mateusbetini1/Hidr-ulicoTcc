@@ -120,7 +120,8 @@ export async function getAdminEmail(headers: HeaderReader) {
   }
 
   if (process.env.NODE_ENV !== 'production' && process.env.AUTH_DEV_BYPASS === 'true') {
-    return 'desenvolvimento@local';
+    // Domínio com ponto, como a API do atendimento pelo WhatsApp exige no e-mail do atendente.
+    return 'desenvolvimento@local.test';
   }
   return null;
 }
