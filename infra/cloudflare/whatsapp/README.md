@@ -45,8 +45,8 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   triagem. `handoffRequested` vale só para pedido claro de falar com uma pessoa, preço, reclamação
   ou urgência crítica. Respostas curtas ("não", "sei lá", "n sei", "porque") nunca recebem pedido
   de respeito; se o Gemini errar nisso, o Worker remove essa frase antes de enviar.
-- Se o Gemini falhar (429, 5xx ou resposta fora do formato), o Worker tenta mais uma vez quando a
-  primeira chamada foi rápida. Se falhar de novo, o cliente recebe a mensagem de indisponibilidade,
+- Se o Gemini falhar (timeout de 8 s, 429, 5xx ou resposta fora do formato), o Worker tenta mais
+  uma vez, com até 8 s, quando a nova tentativa cabe no prazo (veja "Limites do plano Free"). Se falhar de novo, o cliente recebe a mensagem de indisponibilidade,
   mas o que ele escreveu fica no histórico e segue junto com a próxima mensagem. Campos longos
   demais são cortados no limite, sem descartar a resposta.
 - Quando o cliente diz, de qualquer forma, que não sabe ou não tem a informação ("nem ideia",
@@ -326,8 +326,11 @@ O Worker continua publicado, mas não recebe mais avisos.
 
 Cada mensagem usa uma chamada ao Gemini e uma à Graph API. Quando duas mensagens do mesmo
 contato chegam juntas, a que perdeu a gravação consulta o Gemini de novo com o histórico atualizado,
-até três vezes, mas só começa uma nova tentativa se tiverem passado menos de 12 s. Com os timeouts
-de 10 s (Gemini) e 8 s (Graph API), o atendimento fica dentro dos cerca de 30 s que o `waitUntil`
-mantém após a resposta. O tempo de CPU por requisição é pequeno, pois o Worker passa quase todo
+até três vezes, mas só começa uma nova tentativa se tiverem passado menos de 12 s. Cada consulta ao
+Gemini tem até 8 s; uma falha (inclusive timeout, 429, 5xx ou resposta fora do formato) ganha uma
+segunda tentativa de até 8 s quando ela cabe no prazo. Todas as consultas ao Gemini de uma mensagem
+terminam até 22 s depois do aviso da Meta (logs `whatsapp_gemini_sem_nova_tentativa` e
+`whatsapp_gemini_sem_prazo` quando o prazo não comporta a consulta). Com os 8 s da Graph API, o
+atendimento fica dentro dos cerca de 30 s que o `waitUntil` mantém após a resposta. O tempo de CPU por requisição é pequeno, pois o Worker passa quase todo
 o tempo aguardando a rede. [Limites do Workers](https://developers.cloudflare.com/workers/platform/limits/),
 [limites do D1](https://developers.cloudflare.com/d1/platform/limits/)
