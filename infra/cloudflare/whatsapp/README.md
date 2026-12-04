@@ -86,7 +86,73 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
 - Avisos `status: "failed"` geram o log `whatsapp_entrega_falhou` com o código e o título do
   erro da Meta, por exemplo `130497`. Recusas da Graph API geram `whatsapp_envio_recusado`.
   Os logs mostram só os quatro últimos dígitos do contato.
-- Um cron diário (`17 6 * * *`, UTC) apaga conversas e identificadores com mais de sete dias.
+- Um cron diário (`17 6 * * *`, UTC) apaga conversas e identificadores com mais de sete dias e
+  o histórico do painel com mais de 30 dias.
+
+## Atendimento humano (painel)
+
+Um atendente pode assumir a conversa pelo painel comercial, responder pelo mesmo WhatsApp e
+devolvê-la ao bot. A migração `migrations/0007_atendimento_humano.sql` cria:
+
+- `atendimentos`: o modo de cada número, que fica fora de `conversas` para não se perder no
+  cancelamento, no "reiniciar" ou na limpeza. `bot` (padrão), `aguardando` (o cliente pediu
+  atendente) ou `humano` (um atendente assumiu). Guarda também a última mensagem do cliente,
+  base da janela de 24 horas da Meta.
+- `mensagens_whatsapp`: o histórico completo para a aba "Conversa" (cliente, bot, atendente e
+  avisos do sistema), guardado por 30 dias. Cliques em botão aparecem com o título; mídias, como
+  `[imagem] legenda` ou `[áudio]`; mensagens com botões, com os títulos entre colchetes.
+  `conversas.mensagens` continua sendo só o contexto do Gemini.
+
+Comportamento:
+
+- Nos modos `aguardando` e `humano`, a mensagem do cliente só entra no histórico: o bot não
+  responde nada, nem a "cancelar" ou "reiniciar" (log `whatsapp_mensagem_para_atendente`).
+  O modo é conferido de novo antes de cada resposta do bot; se um atendente assumiu durante a
+  consulta ao Gemini, a resposta é descartada (log `whatsapp_resposta_descartada`).
+- Com `ATENDIMENTO_HUMANO = "ligado"`, o pedido de atendente encerra a triagem com
+  "Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui." e o resumo; depois
+  desse envio, a conversa fica `aguardando`. A solicitação vai ao painel como antes. Desligado
+  (padrão), o pedido de atendente continua como era e o bot não pausa sozinho.
+- Ainda com a chave ligada, o cliente que escreve enquanto a conversa está `aguardando` recebe
+  "Um atendente já foi avisado e vai responder por aqui.", no máximo uma vez a cada 2 horas por
+  número (`atendimentos.cortesia_enviada_em`); a mensagem entra no histórico. No modo `humano`,
+  não há nenhuma resposta automática.
+- Os avisos de entrega da Meta (enviada, entregue, lida, falhou) atualizam as mensagens do bot e do
+  atendente sem voltar o estado; até 10 por aviso.
+- **Devolver ao bot** não manda mensagem automática. Se a triagem ainda estava em andamento, o que
+  o cliente e o atendente escreveram durante a pausa entra no contexto do Gemini (as mensagens do
+  atendente com o prefixo `[Atendente]`, que nunca vai para o cliente) e a triagem volta a contar
+  as 24 horas. Se a triagem já tinha encerrado, o bot volta ao menu do pedido.
+- A limpeza diária apaga o modo dos números no modo `bot` sem uso há 30 dias. Uma conversa
+  `aguardando` ou `humano` só volta ao bot pelo painel.
+
+API do painel (chamada pelo servidor do site, nunca pelo navegador). Cada chamada leva
+`X-Painel-Timestamp` (segundos) e `X-Painel-Assinatura`, o HMAC-SHA256 em hex, com
+`PAINEL_WHATSAPP_SECRET`, de `timestamp\nMÉTODO\ncaminho?consulta\nsha256 do corpo em hex`.
+A assinatura vale por 5 minutos e é conferida antes de qualquer rota; sem segredo, com assinatura
+inválida ou vencida, a resposta é `401`. A conversa é encontrada pelo id da solicitação do
+Supabase (`pedidos.solicitacao_id`); solicitação que não veio do WhatsApp recebe `404`.
+
+| Rota | Uso |
+|---|---|
+| `GET /painel/solicitacoes/:id/conversa` | Modo, atendente, `janela_aberta_ate` e as 100 mensagens mais recentes (`?antes=<id>` para as anteriores, `?depois=<id>` só as novas). O número do cliente não vai na resposta. |
+| `GET /painel/atendimentos` | Conversas `aguardando` ou `humano`, com o id da solicitação, para o destaque no painel. |
+| `POST /painel/solicitacoes/:id/assumir` | `{ "atendente_email" }`. O bot para de responder. |
+| `POST /painel/solicitacoes/:id/devolver` | `{ "atendente_email" }`. O bot volta a responder. |
+| `POST /painel/solicitacoes/:id/mensagens` | `{ "texto", "idempotencia", "atendente_email" }`: texto de 1 a 4.096 caracteres e um UUID gerado pelo painel; a mesma chave não envia duas vezes. `409 conversa_nao_assumida` sem assumir; `409 janela_fechada` depois de 24 horas sem mensagem do cliente (ou se a Meta recusar com `131047`); `502 envio_recusado` em outras recusas. A mensagem fica no histórico com o estado da entrega. |
+
+Consulta do modo e das últimas mensagens de um número:
+
+```powershell
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select modo, atendente_email, datetime(modo_desde / 1000, 'unixepoch', '-3 hours') as desde from atendimentos where numero = '$numero'"
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select id, autor, tipo, entrega, substr(texto, 1, 60) as texto, datetime(criada_em / 1000, 'unixepoch', '-3 hours') as em from mensagens_whatsapp where numero = '$numero' order by id desc limit 20"
+```
+
+Para tirar um número do atendimento humano sem o painel:
+
+```powershell
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "update atendimentos set modo = 'bot', atendente_email = null, pausa_apos_mensagem = null where numero = '$numero'"
+```
 
 ## Painel comercial (Supabase)
 
@@ -145,7 +211,8 @@ O esquema está em `migrations/0001_conversas.sql`. Uma linha de `conversas` gua
 A migração `0003_pedidos_e_observacoes.sql` acrescenta `pedidos` (cópia da triagem no
 encerramento), `observacoes_pedido` (complementos com data e hora) e, em `conversas`, o
 `pedido_id` da conversa encerrada e a `etapa` do atendimento depois do encerramento. A limpeza
-diária apaga só `conversas` e `mensagens_processadas`; pedidos e observações ficam guardados.
+diária apaga `conversas` e `mensagens_processadas` com mais de sete dias e `mensagens_whatsapp`
+(migração `0007`) com mais de 30; pedidos e observações ficam guardados.
 
 Consulta dos pedidos com as observações, sem o histórico da conversa:
 
@@ -165,8 +232,9 @@ node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "d
 
 ## Configuração
 
-Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL`, `WHATSAPP_GRAPH_VERSION` e
-`SUPABASE_URL` (o Worker só aceita o projeto de homologação `zutnvrnsahmwuvlhhcuy`).
+Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL`, `WHATSAPP_GRAPH_VERSION`,
+`SUPABASE_URL` (o Worker só aceita o projeto de homologação `zutnvrnsahmwuvlhhcuy`) e
+`ATENDIMENTO_HUMANO` (`desligado` ou `ligado`; veja "Atendimento humano").
 
 Secrets, cadastrados com `wrangler secret put`:
 
@@ -180,8 +248,10 @@ Secrets, cadastrados com `wrangler secret put`:
 | `WHATSAPP_ALLOWED_NUMBERS` | Opcional. Números autorizados, separados por vírgula. Sem ele, o bot responde a qualquer número |
 | `SUPABASE_PUBLISHABLE_KEY` | Chave publishable (`sb_publishable_...`) do projeto de homologação, a mesma do site |
 | `SUPABASE_WHATSAPP_SECRET` | Segredo do WhatsApp, gerado pelo passo 3 de `docs/whatsapp-supabase.md`; só o hash fica no banco |
+| `PAINEL_WHATSAPP_SECRET` | Texto aleatório (64 caracteres hex), cadastrado com o mesmo valor neste Worker e no Worker do site; assina as chamadas de `/painel/` |
 
 Sem os dois secrets do Supabase, o atendimento funciona normalmente e os pedidos esperam na fila.
+Sem `PAINEL_WHATSAPP_SECRET`, o atendimento pelo WhatsApp funciona e a API do painel responde `401`.
 
 Sem `WHATSAPP_VERIFY_TOKEN`, a verificação responde `403`. Sem os demais secrets obrigatórios,
 o `POST` responde `503` e nada é processado.
