@@ -2187,3 +2187,72 @@ test('limpeza diária apaga o histórico e os modos "bot" com mais de 30 dias', 
   assert.deepEqual(historico(env).map((l) => l.texto), ['recente']);
   assert.deepEqual(env.DB.linhas('atendimentos').map((a) => a.numero).sort(), ['2', '3', '4']);
 });
+
+// Nova tentativa também depois de um timeout do Gemini (8 s + 8 s), dentro do prazo de 22 s.
+// O timeout é simulado: a consulta avança o relógio e falha como o AbortSignal.timeout falharia.
+const timeoutDoGemini = () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+const falhaPadrao = 'Desculpe, não consegui responder agora. Tente de novo em alguns minutos.';
+
+test('timeout do Gemini ganha uma nova tentativa e o cliente recebe a resposta normal', async (t) => {
+  const env = ambiente();
+  let agora = Date.UTC(2026, 11, 4, 17, 33);
+  t.mock.method(Date, 'now', () => agora);
+  const sinais = [];
+  const { chamadas, logs } = simularRede(t, {
+    gemini: (_, n) => {
+      if (n === 1) { agora += 8_000; timeoutDoGemini(); }
+      return respostaGemini('Qual é a aplicação do cilindro?');
+    },
+  });
+  const fetchSimulado = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => { if (String(url).includes('generativelanguage')) sinais.push(options.signal); return fetchSimulado(url, options); });
+  await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
+  assert.equal(chamadas.gemini.length, 2);
+  assert.ok(sinais.every((s) => s instanceof AbortSignal), 'cada consulta tem o seu limite de tempo');
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Qual é a aplicação do cilindro?']);
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_nova_tentativa')[1], { motivo: 'gemini_indisponivel' });
+});
+
+test('dois timeouts seguidos: o cliente recebe a mensagem de falha e o texto segue na próxima consulta', async (t) => {
+  const env = ambiente();
+  let agora = Date.UTC(2026, 11, 4, 17, 33);
+  t.mock.method(Date, 'now', () => agora);
+  const { chamadas, logs } = simularRede(t, { gemini: () => { agora += 8_000; timeoutDoGemini(); } });
+  await enviarMensagem(env, 'wamid.1', '12');
+  assert.equal(chamadas.gemini.length, 2);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
+  assert.ok(logs.warn.some(([evento, dados]) => evento === 'whatsapp_gemini_falhou' && dados.motivo === 'gemini_indisponivel'));
+  assert.deepEqual(JSON.parse(env.DB.linhas('conversas')[0].mensagens), [{ role: 'user', content: '12' }]);
+});
+
+test('a nova tentativa só começa se couber inteira no prazo de 22 s', async (t) => {
+  const env = ambiente();
+  let agora = Date.UTC(2026, 11, 4, 17, 33);
+  t.mock.method(Date, 'now', () => agora);
+  // A primeira consulta demorou 15 s e falhou: sobram 7 s, menos que os 8 s de uma tentativa.
+  const { chamadas, logs } = simularRede(t, { gemini: () => { agora += 15_000; return Response.json({}, { status: 503 }); } });
+  await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
+  assert.equal(chamadas.gemini.length, 1);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_sem_nova_tentativa')[1], { motivo: 'HTTP 503', decorridoMs: 15_000 });
+  assert.ok(!logs.warn.some(([evento]) => evento === 'whatsapp_gemini_nova_tentativa'));
+});
+
+test('sem prazo para outra consulta na mesma mensagem, o Gemini não é chamado de novo', async (t) => {
+  const env = ambiente();
+  let agora = Date.UTC(2026, 11, 4, 17, 33);
+  t.mock.method(Date, 'now', () => agora);
+  // Resposta sem sentido para a aplicação, duas vezes: na segunda, o Worker consultaria o Gemini
+  // outra vez na mesma mensagem, mas a primeira consulta já levou 20 s.
+  const { chamadas, logs } = simularRede(t, {
+    gemini: (_, n) => {
+      if (n === 2) agora += 20_000;
+      return respostaGemini('Pode explicar melhor a aplicação?', { unclearField: 'aplicacao', nextQuestionField: 'aplicacao' });
+    },
+  });
+  await enviarMensagem(env, 'wamid.1', 'azul');
+  await enviarMensagem(env, 'wamid.2', 'verde');
+  assert.equal(chamadas.gemini.length, 2);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Pode explicar melhor a aplicação?', falhaPadrao]);
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_sem_prazo')[1], { decorridoMs: 20_000 });
+});

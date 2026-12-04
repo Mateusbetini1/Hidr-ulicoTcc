@@ -7,9 +7,15 @@ const geminiOrigin = 'https://generativelanguage.googleapis.com';
 const webhookPath = '/webhook';
 const dia = 24 * 60 * 60 * 1000;
 const retencaoMs = 7 * dia;
-const geminiTimeoutMs = 10_000;
+// O waitUntil tem cerca de 30 s após a resposta. Cada consulta ao Gemini leva até 8 s; a nova
+// tentativa (inclusive depois de um timeout) só começa se couber inteira, e todas as consultas
+// de uma mensagem terminam até 22 s depois do aviso da Meta, para sobrar tempo ao envio (8 s).
+const geminiTimeoutMs = 8_000;
+const prazoDoGeminiMs = 22_000;
+// Com menos que isso de prazo, o Gemini nem é consultado: o cliente recebe a mensagem de falha.
+const menorConsultaMs = 3_000;
 const graphTimeoutMs = 8_000;
-// O waitUntil tem cerca de 30 s após a resposta. Só repete o Gemini se houver folga.
+// Conflito de gravação: uma nova rodada de resposta só começa se tiverem passado menos de 12 s.
 const prazoParaNovaTentativaMs = 12_000;
 const maxCorpoBytes = 256 * 1024;
 // Supabase de homologação: o Worker só envia para este projeto.
@@ -616,8 +622,9 @@ function lerJson(texto: string): unknown {
   }
 }
 
+// inicio: instante em que o aviso da Meta chegou; o prazo das consultas conta a partir dele.
 async function consultarGemini(
-  env: Env, mensagens: Mensagem[], triagem: Triagem, semResposta: CampoDaTriagem[] = [],
+  env: Env, mensagens: Mensagem[], triagem: Triagem, semResposta: CampoDaTriagem[] = [], inicio = Date.now(),
 ): Promise<RespostaGemini> {
   const naoInformados = semResposta.length
     ? ['O cliente não soube ou não conseguiu informar: ' + semResposta.map((c) => nomesDosCampos[c]).join(', ') +
@@ -628,16 +635,24 @@ async function consultarGemini(
     contents: mensagens.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
     generationConfig: { temperature: 0.2, maxOutputTokens: 1024, responseMimeType: 'application/json', responseJsonSchema },
   };
-  // Falhas momentâneas (429, 5xx, resposta fora do formato) ganham uma segunda tentativa
-  // se a primeira foi rápida; um timeout não é repetido, para caber no prazo do waitUntil.
-  const inicio = Date.now();
-  const primeira = await chamarGemini(env, pedido);
-  if (primeira.ok || Date.now() - inicio > geminiTimeoutMs - 2_000) return primeira;
+  // Falhas momentâneas (timeout, 429, 5xx, resposta fora do formato) ganham uma segunda
+  // tentativa de até 8 s, se ela couber no prazo.
+  const restante = () => inicio + prazoDoGeminiMs - Date.now();
+  if (restante() < menorConsultaMs) {
+    console.warn('whatsapp_gemini_sem_prazo', { decorridoMs: Date.now() - inicio });
+    return { ok: false, erro: 'sem_prazo' };
+  }
+  const primeira = await chamarGemini(env, pedido, Math.min(geminiTimeoutMs, restante()));
+  if (primeira.ok) return primeira;
+  if (restante() < geminiTimeoutMs) {
+    console.warn('whatsapp_gemini_sem_nova_tentativa', { motivo: primeira.erro, decorridoMs: Date.now() - inicio });
+    return primeira;
+  }
   console.warn('whatsapp_gemini_nova_tentativa', { motivo: primeira.erro });
-  return chamarGemini(env, pedido);
+  return chamarGemini(env, pedido, geminiTimeoutMs);
 }
 
-async function chamarGemini(env: Env, pedido: unknown): Promise<RespostaGemini> {
+async function chamarGemini(env: Env, pedido: unknown, timeoutMs: number): Promise<RespostaGemini> {
   let corpo: unknown;
   try {
     const resposta = await fetch(
@@ -647,7 +662,7 @@ async function chamarGemini(env: Env, pedido: unknown): Promise<RespostaGemini> 
         headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'Content-Type': 'application/json' },
         body: JSON.stringify(pedido),
         redirect: 'manual',
-        signal: AbortSignal.timeout(geminiTimeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       },
     );
     if (!resposta.ok) return { ok: false, erro: `HTTP ${resposta.status}` };
@@ -1351,7 +1366,7 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
   return 'ok';
 }
 
-async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito'> {
+async function responder(recebida: Recebida, env: Env, inicio = Date.now()): Promise<'ok' | 'conflito'> {
   const agora = Date.now();
   const linha = await env.DB
     .prepare(
@@ -1438,7 +1453,7 @@ async function responder(recebida: Recebida, env: Env): Promise<'ok' | 'conflito
   // Dados que viraram "não informado" nesta mensagem não podem voltar a ter valor nela.
   const marcadosAgora = new Set<CampoDaTriagem>();
   for (let passo = 0; passo < 2 && !resultado; passo++) {
-    const gemini = await consultarGemini(env, mensagens, triagemBase, controle.semResposta);
+    const gemini = await consultarGemini(env, mensagens, triagemBase, controle.semResposta, inicio);
     if (!gemini.ok) {
       console.warn('whatsapp_gemini_falhou', { motivo: gemini.erro, contato });
       // Guarda o que o cliente escreveu para a próxima consulta não perder o dado informado.
@@ -1617,7 +1632,7 @@ async function atender(recebida: Recebida, env: Env, inicio: number) {
     return;
   }
   for (let tentativa = 1; ; tentativa++) {
-    if ((await responder(recebida, env)) === 'ok') return;
+    if ((await responder(recebida, env, inicio)) === 'ok') return;
     if (tentativa >= 3 || Date.now() - inicio > prazoParaNovaTentativaMs) {
       console.warn('whatsapp_conflito_sem_resposta', { contato: mascarar(recebida.de) });
       return;
