@@ -11,7 +11,9 @@
     "GEMINI_CHATBOT_MODEL": "gemini-3.5-flash-lite",
     "WHATSAPP_GRAPH_VERSION": "v25.0",
     // Supabase de homologação. A chave publishable e o segredo do WhatsApp são secrets.
-    "SUPABASE_URL": "https://zutnvrnsahmwuvlhhcuy.supabase.co"
+    "SUPABASE_URL": "https://zutnvrnsahmwuvlhhcuy.supabase.co",
+    // "ligado": o pedido de atendente pausa o bot até um atendente assumir e devolver a conversa pelo painel.
+    "ATENDIMENTO_HUMANO": "desligado"
   },
   "d1_databases": [
     {
@@ -22,6 +24,6 @@
       "migrations_dir": "migrations"
     }
   ],
-  // A cada 5 minutos, a fila de envio ao Supabase; às 6h17 (UTC), a limpeza dos registros com mais de sete dias.
+  // A cada 5 minutos, a fila de envio ao Supabase; às 6h17 (UTC), a limpeza (conversas com mais de sete dias, histórico com mais de 30).
   "triggers": { "crons": ["*/5 * * * *", "17 6 * * *"] }
 }

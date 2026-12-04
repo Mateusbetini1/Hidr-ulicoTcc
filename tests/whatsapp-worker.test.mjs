@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -71,7 +71,8 @@ const erroDoSupabase = (code, status) => Response.json({ code, message: 'erro si
 
 function simularRede(t, {
   gemini = () => respostaGemini('Qual a aplicação do cilindro?'),
-  graph = () => Response.json({ messages: [{ id: 'wamid.resposta' }] }),
+  // Cada envio recebe um id próprio da Meta, como na Graph API real.
+  graph = () => Response.json({ messages: [{ id: `wamid.enviada.${randomUUID()}` }] }),
   supabase: responderSupabase = supabaseRespondeOk,
 } = {}) {
   const chamadas = { gemini: [], enviadas: [], supabase: [], ordem: [] };
@@ -1556,11 +1557,13 @@ test('limpeza diária apaga registros com mais de sete dias', async (t) => {
 test('chaves ficam fora do código e da configuração versionada', () => {
   const config = JSON.parse(wrangler.replace(/^\s*\/\/.*$/gm, ''));
   assert.equal(config.name, 'wg-whatsapp-bot');
-  assert.deepEqual(Object.keys(config.vars).sort(), ['GEMINI_CHATBOT_MODEL', 'SUPABASE_URL', 'WHATSAPP_GRAPH_VERSION']);
+  assert.deepEqual(Object.keys(config.vars).sort(), ['ATENDIMENTO_HUMANO', 'GEMINI_CHATBOT_MODEL', 'SUPABASE_URL', 'WHATSAPP_GRAPH_VERSION']);
+  // O atendimento humano começa desligado; é ligado depois do painel publicado.
+  assert.equal(config.vars.ATENDIMENTO_HUMANO, 'desligado');
   assert.equal(config.vars.SUPABASE_URL, 'https://zutnvrnsahmwuvlhhcuy.supabase.co');
   assert.deepEqual(config.triggers.crons, ['*/5 * * * *', '17 6 * * *']);
   assert.equal(config.d1_databases[0].binding, 'DB');
-  for (const nome of ['WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'GEMINI_API_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_WHATSAPP_SECRET']) {
+  for (const nome of ['WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'GEMINI_API_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_WHATSAPP_SECRET', 'PAINEL_WHATSAPP_SECRET']) {
     assert.ok(!(nome in config.vars), `${nome} deve ser secret`);
   }
   assert.doesNotMatch(source + wrangler, /EAA[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}/);
@@ -1743,4 +1746,444 @@ test('número solto: aplicação só com número pede esclarecimento; prazo com 
     assert.equal(triagemGravada[campo], esclarecimento ? '' : valor, `${campo} "${valor}"`);
     t.mock.restoreAll();
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Atendimento humano (migração 0007): histórico, modo da conversa e API do painel.
+
+const segredoDoPainel = 'c'.repeat(64);
+const atendente = 'equipe@wghidraulica.com.br';
+const historico = (env) => env.DB.linhas('mensagens_whatsapp');
+const atendimentoDe = (env, n = numero) => env.DB.linhas('atendimentos').find((a) => a.numero === n);
+const postarMensagem = async (env, mensagem) => { await postar(env, avisoDeMensagens([mensagem])).concluir(); };
+const avisoDeStatus = (statuses) => ({
+  object: 'whatsapp_business_account',
+  entry: [{ changes: [{ field: 'messages', value: { metadata: { phone_number_id: segredos.WHATSAPP_PHONE_NUMBER_ID }, statuses } }] }],
+});
+
+// Solicitação do painel ligada ao número, como sincronizarPedido deixa no D1.
+async function pedidoNoPainel(env, solicitacao = idDaSolicitacao, n = numero) {
+  await env.DB.prepare(
+    'insert into pedidos (numero, mensagens, triagem, pronta_para_revisao, pediu_atendente, encerrado_em, solicitacao_id, envio_estado) ' +
+    "values (?, '[]', ?, 0, 1, ?, ?, 'criada')",
+  ).bind(n, JSON.stringify(triagem()), Date.now(), solicitacao).run();
+}
+
+// Chamada do site ao Worker, assinada como o painel assina.
+async function chamarPainel(env, metodo, caminho, corpo, opcoes = {}) {
+  const { segredo = segredoDoPainel, instante = Math.floor(Date.now() / 1000), corpoAssinado, caminhoAssinado = caminho, semCabecalhos } = opcoes;
+  const texto = corpo === undefined ? '' : JSON.stringify(corpo);
+  const assinado = corpoAssinado === undefined ? texto : JSON.stringify(corpoAssinado);
+  const hash = createHash('sha256').update(assinado).digest('hex');
+  const assinatura = createHmac('sha256', segredo).update(`${instante}\n${metodo}\n${caminhoAssinado}\n${hash}`).digest('hex');
+  const headers = semCabecalhos ? {} : { 'X-Painel-Timestamp': String(instante), 'X-Painel-Assinatura': assinatura };
+  if (corpo !== undefined) headers['Content-Type'] = 'application/json';
+  const resposta = await worker.fetch(new Request(`https://wg-whatsapp-bot.example.workers.dev${caminho}`, {
+    method: metodo, headers, body: corpo === undefined ? undefined : texto,
+  }), env, {});
+  assert.equal(resposta.headers.get('cache-control'), 'no-store');
+  return { status: resposta.status, corpo: await resposta.json() };
+}
+const rotaDaSolicitacao = (acao, id = idDaSolicitacao) => `/painel/solicitacoes/${id}/${acao}`;
+
+test('histórico guarda cliente e bot: texto, título do botão, mídia e botões enviados', async (t) => {
+  const env = ambiente();
+  simularRede(t);
+  await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+  await postarMensagem(env, { id: 'wamid.2', from: numero, type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: 'servico_reforma', title: 'Reforma/Manutenção' } } });
+  await postarMensagem(env, { id: 'wamid.3', from: numero, type: 'image', image: { id: 'midia', caption: 'foto do cilindro' } });
+  await postarMensagem(env, { id: 'wamid.4', from: numero, type: 'audio', audio: { id: 'midia' } });
+  await enviarMensagem(env, 'wamid.5', 'cancelar');
+
+  const linhas = historico(env);
+  assert.deepEqual(linhas.map((l) => [l.autor, l.tipo, l.texto]), [
+    ['cliente', 'texto', 'Preciso reformar um cilindro'],
+    ['bot', 'texto', 'Qual a aplicação do cilindro?'],
+    ['cliente', 'botao', 'Reforma/Manutenção'],
+    ['bot', 'texto', 'Qual a aplicação do cilindro?'],
+    ['cliente', 'midia', '[imagem] foto do cilindro'],
+    ['bot', 'texto', 'Por enquanto eu só consigo ler mensagens de texto. Pode me escrever o que você precisa?'],
+    ['cliente', 'midia', '[áudio]'],
+    ['bot', 'texto', 'Por enquanto eu só consigo ler mensagens de texto. Pode me escrever o que você precisa?'],
+    ['cliente', 'texto', 'cancelar'],
+    ['bot', 'interativo', 'Quer mesmo cancelar esta solicitação? Ela não será encaminhada à equipe.\n[Sim, cancelar] [Não, manter pedido]'],
+  ]);
+  assert.deepEqual(linhas.filter((l) => l.autor === 'cliente').map((l) => l.wamid), ['wamid.1', 'wamid.2', 'wamid.3', 'wamid.4', 'wamid.5']);
+  const doBot = linhas.filter((l) => l.autor === 'bot');
+  assert.ok(doBot.every((l) => l.entrega === 'enviada' && /^wamid\.enviada\./.test(l.wamid)));
+  assert.equal(new Set(doBot.map((l) => l.wamid)).size, doBot.length, 'cada envio tem o seu id da Meta');
+  const atendimento = atendimentoDe(env);
+  assert.equal(atendimento.modo, 'bot');
+  assert.ok(atendimento.ultima_mensagem_cliente_em > 0);
+  // Reenvio do mesmo aviso pela Meta não duplica o histórico.
+  await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+  assert.equal(historico(env).length, linhas.length);
+});
+
+test('status de entrega atualizam a mensagem enviada sem voltar o estado; a falha guarda o erro', async (t) => {
+  const env = ambiente();
+  let id = 0;
+  const { logs } = simularRede(t, { graph: () => Response.json({ messages: [{ id: `wamid.bot${++id}` }] }) });
+  await enviarMensagem(env, 'wamid.1', 'oi');
+  await enviarMensagem(env, 'wamid.2', 'tudo bem?');
+  // Fora de ordem: "lida" chega antes de "entregue" e "enviada".
+  await postar(env, avisoDeStatus([
+    { id: 'wamid.bot1', status: 'read' }, { id: 'wamid.bot1', status: 'delivered' }, { id: 'wamid.bot1', status: 'sent' },
+    { id: 'wamid.bot2', status: 'failed', recipient_id: numero, errors: [{ code: 131047, title: 'Re-engagement message' }] },
+    // Status com o id de uma mensagem do cliente não altera a mensagem recebida.
+    { id: 'wamid.1', status: 'read' },
+  ])).concluir();
+  const porWamid = Object.fromEntries(historico(env).map((l) => [l.wamid, l]));
+  assert.equal(porWamid['wamid.bot1'].entrega, 'lida');
+  assert.equal(porWamid['wamid.bot2'].entrega, 'falhou');
+  assert.equal(porWamid['wamid.bot2'].erro, '131047: Re-engagement message');
+  assert.equal(porWamid['wamid.1'].entrega, null);
+  assert.equal(logs.error.filter(([evento]) => evento === 'whatsapp_entrega_falhou').length, 1);
+  // Envio recusado pela Graph API fica no histórico como falha.
+  t.mock.restoreAll();
+  simularRede(t, { graph: () => Response.json({ error: { code: 131030 } }, { status: 400 }) });
+  await enviarMensagem(env, 'wamid.3', 'alguém aí?');
+  const ultima = historico(env).at(-1);
+  assert.deepEqual([ultima.autor, ultima.entrega, ultima.erro, ultima.wamid], ['bot', 'falhou', 'HTTP 400 código 131030', null]);
+});
+
+test('conversa com atendente ou aguardando: o bot não responde, nem a "cancelar" ou "reiniciar"', async (t) => {
+  for (const modo of ['humano', 'aguardando']) {
+    const env = ambiente();
+    let agora = Date.UTC(2026, 11, 4, 12);
+    t.mock.method(Date, 'now', () => agora);
+    const { chamadas, logs } = simularRede(t);
+    await env.DB.prepare('insert into atendimentos (numero, modo, atualizado_em) values (?, ?, ?)').bind(numero, modo, agora).run();
+    for (const [i, body] of ['oi', 'cancelar', 'reiniciar', 'quero falar com alguém'].entries()) {
+      agora += 60_000;
+      await enviarMensagem(env, `wamid.${i}`, body);
+    }
+    await postarMensagem(env, { id: 'wamid.audio', from: numero, type: 'audio', audio: { id: 'midia' } });
+    assert.equal(chamadas.gemini.length + chamadas.enviadas.length, 0, modo);
+    assert.deepEqual(historico(env).map((l) => [l.autor, l.texto]), [
+      ['cliente', 'oi'], ['cliente', 'cancelar'], ['cliente', 'reiniciar'], ['cliente', 'quero falar com alguém'], ['cliente', '[áudio]'],
+    ]);
+    assert.equal(atendimentoDe(env).modo, modo);
+    assert.equal(atendimentoDe(env).ultima_mensagem_cliente_em, agora);
+    assert.equal(logs.info.filter(([evento]) => evento === 'whatsapp_mensagem_para_atendente').length, 5);
+    t.mock.restoreAll();
+  }
+});
+
+test('atendente assume enquanto o Gemini responde: a resposta do bot é descartada', async (t) => {
+  const env = ambiente();
+  const { chamadas, logs } = simularRede(t, {
+    gemini: async () => {
+      await env.DB.prepare("update atendimentos set modo = 'humano' where numero = ?").bind(numero).run();
+      return respostaGemini('Qual a aplicação do cilindro?');
+    },
+  });
+  await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+  assert.equal(chamadas.gemini.length, 1);
+  assert.equal(chamadas.enviadas.length, 0);
+  assert.deepEqual(historico(env).map((l) => l.autor), ['cliente']);
+  assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_resposta_descartada')[1], { contato: '***0000', modo: 'humano' });
+});
+
+test('pedido de atendente: desligado, mantém o encaminhamento; ligado, avisa e deixa a conversa aguardando atendente', async (t) => {
+  const gemini = () => respostaGemini('', { handoffRequested: true, triage: triagem({ aplicacao: 'prensa' }) });
+  const desligado = ambiente({ ...supabase });
+  simularRede(t, { gemini });
+  await enviarMensagem(desligado, 'wamid.1', 'quero falar com uma pessoa');
+  assert.match(historico(desligado).at(-1).texto, /^Certo! Vou encaminhar sua conversa/);
+  assert.equal(atendimentoDe(desligado).modo, 'bot');
+  t.mock.restoreAll();
+
+  const env = ambiente({ ...supabase, ATENDIMENTO_HUMANO: 'ligado' });
+  const { chamadas } = simularRede(t, { gemini });
+  await enviarMensagem(env, 'wamid.1', 'quero falar com uma pessoa');
+  assert.equal(chamadas.enviadas.length, 1);
+  assert.equal(chamadas.enviadas[0].texto, [
+    'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.', '',
+    'Resumo do que você me contou:', '• Serviço: Reforma', '• Aplicação: prensa', '• Quantidade: não informado',
+    '• Medidas: não informado', '• Problema: não informado', '• Prazo desejado: não informado',
+  ].join('\n'));
+  // A mensagem sai antes da pausa e a solicitação chega ao painel.
+  assert.deepEqual(chamadas.ordem, ['gemini', 'whatsapp', 'supabase:criar_solicitacao_whatsapp']);
+  const atendimento = atendimentoDe(env);
+  assert.equal(atendimento.modo, 'aguardando');
+  const linhas = historico(env);
+  assert.deepEqual(linhas.map((l) => l.autor), ['cliente', 'bot', 'sistema']);
+  assert.equal(atendimento.pausa_apos_mensagem, linhas[1].id);
+  assert.equal(env.DB.linhas('pedidos')[0].solicitacao_id, idDaSolicitacao);
+
+  // Enquanto aguarda, o cliente escreve e recebe só o aviso de cortesia (sem o menu pós-encerramento nem o Gemini).
+  await enviarMensagem(env, 'wamid.2', 'alô?');
+  assert.equal(chamadas.gemini.length, 1);
+  assert.equal(chamadas.enviadas.length, 2);
+  assert.equal(chamadas.enviadas[1].texto, 'Um atendente já foi avisado e vai responder por aqui.');
+  assert.deepEqual(historico(env).slice(-2).map((l) => [l.autor, l.texto]), [
+    ['cliente', 'alô?'], ['bot', 'Um atendente já foi avisado e vai responder por aqui.'],
+  ]);
+});
+
+test('aguardando atendente: cortesia no máximo a cada 2 horas, só com a chave ligada; no modo humano, nada', async (t) => {
+  const cortesia = 'Um atendente já foi avisado e vai responder por aqui.';
+  const env = ambiente({ ATENDIMENTO_HUMANO: 'ligado' });
+  let agora = Date.UTC(2026, 11, 4, 12);
+  t.mock.method(Date, 'now', () => agora);
+  const { chamadas, logs } = simularRede(t);
+  await env.DB.prepare("insert into atendimentos (numero, modo, atualizado_em) values (?, 'aguardando', ?)").bind(numero, agora).run();
+
+  await enviarMensagem(env, 'wamid.1', 'oi');
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [cortesia]);
+  // Dentro das 2 horas, nenhuma outra resposta, nem a "cancelar".
+  for (const [id, minutos, body] of [['wamid.2', 30, 'alguém aí?'], ['wamid.3', 89, 'cancelar']]) {
+    agora += minutos * 60_000;
+    await enviarMensagem(env, id, body);
+  }
+  assert.equal(chamadas.enviadas.length, 1);
+  // Passadas 2 horas da última cortesia, ela volta uma vez.
+  agora = Date.UTC(2026, 11, 4, 14);
+  await enviarMensagem(env, 'wamid.4', 'ainda aguardando');
+  agora += 60_000;
+  await enviarMensagem(env, 'wamid.5', 'ok');
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [cortesia, cortesia]);
+  assert.equal(chamadas.gemini.length, 0);
+  assert.deepEqual(historico(env).map((l) => [l.autor, l.texto]), [
+    ['cliente', 'oi'], ['bot', cortesia], ['cliente', 'alguém aí?'], ['cliente', 'cancelar'],
+    ['cliente', 'ainda aguardando'], ['bot', cortesia], ['cliente', 'ok'],
+  ]);
+  assert.ok(historico(env).filter((l) => l.autor === 'bot').every((l) => l.entrega === 'enviada' && l.wamid));
+  assert.equal(atendimentoDe(env).cortesia_enviada_em, Date.UTC(2026, 11, 4, 14));
+  assert.equal(logs.info.filter(([evento]) => evento === 'whatsapp_cortesia_enviada').length, 2);
+
+  // Duas mensagens simultâneas recebem um único aviso.
+  agora += 3 * 60 * 60 * 1000;
+  await Promise.all([
+    postar(env, avisoDeMensagens([texto('wamid.6', 'primeira')])).concluir(),
+    postar(env, avisoDeMensagens([texto('wamid.7', 'segunda')])).concluir(),
+  ]);
+  assert.equal(chamadas.enviadas.length, 3);
+
+  // Modo humano: nenhuma resposta automática, mesmo com a chave ligada.
+  await env.DB.prepare("update atendimentos set modo = 'humano', cortesia_enviada_em = null where numero = ?").bind(numero).run();
+  agora += 3 * 60 * 60 * 1000;
+  await enviarMensagem(env, 'wamid.8', 'oi de novo');
+  assert.equal(chamadas.enviadas.length, 3);
+  t.mock.restoreAll();
+
+  // Chave desligada: aguardando fica em silêncio.
+  const desligado = ambiente();
+  const rede = simularRede(t);
+  await desligado.DB.prepare("insert into atendimentos (numero, modo, atualizado_em) values (?, 'aguardando', ?)").bind(numero, Date.now()).run();
+  await enviarMensagem(desligado, 'wamid.1', 'oi');
+  assert.equal(rede.chamadas.enviadas.length, 0);
+  assert.equal(atendimentoDe(desligado).cortesia_enviada_em, null);
+});
+
+test('API do painel: sem segredo, sem assinatura, assinatura vencida ou de outro pedido recebe 401', async (t) => {
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: `${segredoDoPainel}\n` });
+  const { chamadas, logs } = simularRede(t);
+  await pedidoNoPainel(env);
+  const corpo = { atendente_email: atendente };
+  const caminho = rotaDaSolicitacao('assumir');
+  const agora = Math.floor(Date.now() / 1000);
+  const recusas = [
+    await chamarPainel(ambiente(), 'POST', caminho, corpo),
+    await chamarPainel(ambiente({ PAINEL_WHATSAPP_SECRET: 'curto' }), 'POST', caminho, corpo, { segredo: 'curto' }),
+    await chamarPainel(env, 'POST', caminho, corpo, { semCabecalhos: true }),
+    await chamarPainel(env, 'POST', caminho, corpo, { segredo: 'd'.repeat(64) }),
+    await chamarPainel(env, 'POST', caminho, corpo, { instante: agora - 6 * 60 }),
+    await chamarPainel(env, 'POST', caminho, corpo, { instante: agora + 6 * 60 }),
+    await chamarPainel(env, 'POST', caminho, corpo, { caminhoAssinado: rotaDaSolicitacao('devolver') }),
+    await chamarPainel(env, 'POST', caminho, corpo, { corpoAssinado: { atendente_email: 'outro@wg.com.br' } }),
+    await chamarPainel(env, 'GET', `${rotaDaSolicitacao('conversa')}?antes=5`, undefined, { caminhoAssinado: rotaDaSolicitacao('conversa') }),
+  ];
+  for (const [i, r] of recusas.entries()) assert.deepEqual([i, r.status, r.corpo], [i, 401, { erro: 'nao_autorizado' }]);
+  assert.equal(env.DB.linhas('atendimentos').length, 0);
+  assert.equal(logs.warn.filter(([evento]) => evento === 'whatsapp_painel_assinatura_invalida').length, 7);
+
+  // Assinatura válida: rotas, métodos e solicitações inexistentes.
+  assert.equal((await chamarPainel(env, 'GET', '/painel/outra')).status, 404);
+  assert.equal((await chamarPainel(env, 'GET', rotaDaSolicitacao('conversa', 'nao-e-uuid'))).status, 404);
+  assert.equal((await chamarPainel(env, 'GET', caminho)).status, 405);
+  assert.equal((await chamarPainel(env, 'POST', '/painel/atendimentos', {})).status, 405);
+  const outra = await chamarPainel(env, 'GET', rotaDaSolicitacao('conversa', '00000000-0000-4000-8000-0000000000ff'));
+  assert.deepEqual([outra.status, outra.corpo.erro], [404, 'sem_conversa']);
+  assert.deepEqual(await chamarPainel(env, 'POST', caminho, { atendente_email: 'sem-arroba' }), { status: 400, corpo: { erro: 'atendente_invalido' } });
+  assert.equal((await chamarPainel(env, 'POST', caminho, ['lista'])).status, 400);
+  assert.equal(chamadas.enviadas.length + chamadas.gemini.length, 0);
+  assert.equal(env.DB.linhas('atendimentos').length, 0);
+});
+
+test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o que foi dito na pausa', async (t) => {
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel });
+  let agora = Date.UTC(2026, 11, 4, 12);
+  t.mock.method(Date, 'now', () => agora);
+  const { chamadas } = simularRede(t);
+  await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+  await pedidoNoPainel(env);
+
+  let conversa = await chamarPainel(env, 'GET', rotaDaSolicitacao('conversa'));
+  assert.equal(conversa.status, 200);
+  assert.deepEqual([conversa.corpo.modo, conversa.corpo.janela_aberta_ate, conversa.corpo.mais], ['bot', agora + dia, false]);
+  assert.deepEqual(conversa.corpo.mensagens.map((m) => [m.autor, m.texto]), [
+    ['cliente', 'Preciso reformar um cilindro'], ['bot', 'Qual a aplicação do cilindro?'],
+  ]);
+  assert.ok(!JSON.stringify(conversa.corpo).includes(numero), 'o painel recebe a conversa sem o número');
+
+  agora += 60_000;
+  const assumida = await chamarPainel(env, 'POST', rotaDaSolicitacao('assumir'), { atendente_email: ' Equipe@WGHidraulica.com.br ' });
+  assert.deepEqual(assumida, { status: 200, corpo: { modo: 'humano', atendente_email: atendente } });
+  assert.equal(atendimentoDe(env).modo_desde, agora);
+
+  agora += 60_000;
+  await enviarMensagem(env, 'wamid.2', 'É para uma prensa de 200 toneladas');
+  agora += 60_000;
+  const chave = randomUUID();
+  const enviada = await chamarPainel(env, 'POST', rotaDaSolicitacao('mensagens'), {
+    texto: '  Olá, sou da equipe da WG. Qual o diâmetro da haste?  ', idempotencia: chave, atendente_email: atendente,
+  });
+  assert.equal(enviada.status, 200);
+  assert.deepEqual([enviada.corpo.repetida, enviada.corpo.mensagem.autor, enviada.corpo.mensagem.entrega, enviada.corpo.mensagem.atendente_email],
+    [false, 'atendente', 'enviada', atendente]);
+  assert.deepEqual(chamadas.enviadas.at(-1).corpo, {
+    messaging_product: 'whatsapp', recipient_type: 'individual', to: numero,
+    type: 'text', text: { preview_url: false, body: 'Olá, sou da equipe da WG. Qual o diâmetro da haste?' },
+  });
+  // A mesma chave não envia de novo.
+  const repetida = await chamarPainel(env, 'POST', rotaDaSolicitacao('mensagens'), { texto: 'outro texto', idempotencia: chave, atendente_email: atendente });
+  assert.deepEqual([repetida.status, repetida.corpo.repetida, repetida.corpo.mensagem.id], [200, true, enviada.corpo.mensagem.id]);
+  assert.equal(chamadas.enviadas.length, 2);
+
+  agora += 60_000;
+  await enviarMensagem(env, 'wamid.3', 'Diâmetro 80 mm');
+  assert.equal(chamadas.gemini.length, 1, 'o Gemini não é consultado durante o atendimento humano');
+
+  agora += 60_000;
+  const devolvida = await chamarPainel(env, 'POST', rotaDaSolicitacao('devolver'), { atendente_email: atendente });
+  assert.deepEqual(devolvida, { status: 200, corpo: { modo: 'bot', contexto_atualizado: true } });
+  assert.equal(chamadas.enviadas.length, 2, 'devolver não manda mensagem automática');
+  const [linha] = env.DB.linhas('conversas');
+  assert.equal(linha.atualizada_em, agora);
+  assert.deepEqual(JSON.parse(linha.mensagens), [
+    { role: 'user', content: 'Preciso reformar um cilindro' },
+    { role: 'assistant', content: 'Qual a aplicação do cilindro?' },
+    { role: 'user', content: 'É para uma prensa de 200 toneladas' },
+    { role: 'assistant', content: '[Atendente] Olá, sou da equipe da WG. Qual o diâmetro da haste?' },
+    { role: 'user', content: 'Diâmetro 80 mm' },
+  ]);
+
+  agora += 60_000;
+  await enviarMensagem(env, 'wamid.4', 'Preciso em 15 dias');
+  assert.equal(chamadas.gemini.length, 2);
+  const contexto = chamadas.gemini[1].contents;
+  assert.deepEqual(contexto.slice(-2), [
+    { role: 'model', parts: [{ text: '[Atendente] Olá, sou da equipe da WG. Qual o diâmetro da haste?' }] },
+    { role: 'user', parts: [{ text: 'Diâmetro 80 mm\nPreciso em 15 dias' }] },
+  ]);
+  assert.match(chamadas.gemini[1].systemInstruction.parts[0].text, /\[Atendente\]/);
+  assert.equal(chamadas.enviadas.length, 3);
+
+  conversa = await chamarPainel(env, 'GET', rotaDaSolicitacao('conversa'));
+  assert.equal(conversa.corpo.modo, 'bot');
+  assert.deepEqual(conversa.corpo.mensagens.map((m) => m.autor), [
+    'cliente', 'bot', 'sistema', 'cliente', 'atendente', 'cliente', 'sistema', 'cliente', 'bot',
+  ]);
+  assert.deepEqual(conversa.corpo.mensagens.filter((m) => m.autor === 'sistema').map((m) => m.texto), [
+    `${atendente} assumiu a conversa.`, `${atendente} devolveu a conversa ao bot.`,
+  ]);
+  // Paginação: só as novas depois de um id, e as anteriores a um id.
+  const ids = conversa.corpo.mensagens.map((m) => m.id);
+  const novas = await chamarPainel(env, 'GET', `${rotaDaSolicitacao('conversa')}?depois=${ids[6]}`);
+  assert.deepEqual(novas.corpo.mensagens.map((m) => m.id), ids.slice(7));
+  const antigas = await chamarPainel(env, 'GET', `${rotaDaSolicitacao('conversa')}?antes=${ids[2]}`);
+  assert.deepEqual(antigas.corpo.mensagens.map((m) => m.id), ids.slice(0, 2));
+  // Devolver de novo não muda nada.
+  assert.deepEqual((await chamarPainel(env, 'POST', rotaDaSolicitacao('devolver'), { atendente_email: atendente })).corpo, { modo: 'bot', contexto_atualizado: false });
+});
+
+test('mensagem do atendente: só com a conversa assumida e dentro da janela de 24 horas', async (t) => {
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel });
+  let agora = Date.UTC(2026, 11, 4, 12);
+  t.mock.method(Date, 'now', () => agora);
+  let graph = () => Response.json({ messages: [{ id: `wamid.${randomUUID()}` }] });
+  const { chamadas } = simularRede(t, { graph: (body) => graph(body) });
+  await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+  await pedidoNoPainel(env);
+  const enviar = (texto, extra = {}) => chamarPainel(env, 'POST', rotaDaSolicitacao('mensagens'), {
+    texto, idempotencia: randomUUID(), atendente_email: atendente, ...extra,
+  });
+
+  const semAssumir = await enviar('Olá');
+  assert.deepEqual([semAssumir.status, semAssumir.corpo.erro], [409, 'conversa_nao_assumida']);
+  await chamarPainel(env, 'POST', rotaDaSolicitacao('assumir'), { atendente_email: atendente });
+  for (const [texto, extra, erro] of [
+    ['   ', {}, 'texto_invalido'], ['x'.repeat(4097), {}, 'texto_invalido'], [42, {}, 'texto_invalido'],
+    ['Olá', { idempotencia: 'abc' }, 'idempotencia_invalida'], ['Olá', { atendente_email: 'x' }, 'atendente_invalido'],
+  ]) {
+    const r = await enviar(texto, extra);
+    assert.deepEqual([r.status, r.corpo.erro], [400, erro], erro);
+  }
+  assert.equal((await enviar('x'.repeat(4096))).status, 200);
+
+  // Mais de 24 horas sem mensagem do cliente: o painel nem tenta enviar.
+  const enviadas = chamadas.enviadas.length;
+  agora += dia + 60_000;
+  const fechada = await enviar('Olá, ainda precisa do orçamento?');
+  assert.deepEqual([fechada.status, fechada.corpo.erro, fechada.corpo.janela_aberta_ate], [409, 'janela_fechada', agora - 60_000]);
+  assert.equal(chamadas.enviadas.length, enviadas);
+  // O cliente escreve de novo (o bot continua em silêncio) e a janela reabre.
+  await enviarMensagem(env, 'wamid.2', 'Oi, ainda preciso');
+  assert.equal(chamadas.enviadas.length, enviadas);
+  assert.equal((await enviar('Que bom! Vamos seguir.')).status, 200);
+
+  // A Meta recusa por janela fechada (131047) ou por outro motivo: a mensagem fica como falha.
+  graph = () => Response.json({ error: { code: 131047, message: 'Re-engagement message' } }, { status: 400 });
+  const recusada = await enviar('Mensagem recusada pela Meta');
+  assert.deepEqual([recusada.status, recusada.corpo.erro, recusada.corpo.detalhe.entrega], [409, 'janela_fechada', 'falhou']);
+  graph = () => Response.json({ error: { code: 1 } }, { status: 500 });
+  const indisponivel = await enviar('Graph fora do ar');
+  assert.deepEqual([indisponivel.status, indisponivel.corpo.erro], [502, 'envio_recusado']);
+  const falhas = historico(env).filter((l) => l.autor === 'atendente' && l.entrega === 'falhou');
+  assert.deepEqual(falhas.map((l) => l.erro), ['HTTP 400 código 131047', 'HTTP 500 código 1']);
+  // Mensagem que falhou não entra no contexto do Gemini na devolução.
+  await chamarPainel(env, 'POST', rotaDaSolicitacao('devolver'), { atendente_email: atendente });
+  assert.ok(!env.DB.linhas('conversas')[0].mensagens.includes('Graph fora do ar'));
+});
+
+test('lista de atendimentos mostra as conversas aguardando ou com atendente, com a solicitação', async (t) => {
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel });
+  const agora = Date.UTC(2026, 11, 4, 12);
+  t.mock.method(Date, 'now', () => agora);
+  simularRede(t);
+  const outra = '00000000-0000-4000-8000-0000000000aa';
+  await pedidoNoPainel(env, idDaSolicitacao, numero);
+  await pedidoNoPainel(env, outra, '5514988880000');
+  const inserir = (n, modo, desde, email = null) => env.DB.prepare(
+    'insert into atendimentos (numero, modo, atendente_email, modo_desde, ultima_mensagem_cliente_em, atualizado_em) values (?, ?, ?, ?, ?, ?)',
+  ).bind(n, modo, email, desde, desde, desde).run();
+  await inserir(numero, 'humano', agora - 1000, atendente);
+  await inserir('5514988880000', 'aguardando', agora - 5000);
+  await inserir('5514977770000', 'bot', agora - 9000);
+  const { status, corpo } = await chamarPainel(env, 'GET', '/painel/atendimentos');
+  assert.equal(status, 200);
+  assert.deepEqual(corpo.atendimentos, [
+    { solicitacao_id: outra, modo: 'aguardando', atendente_email: null, modo_desde: agora - 5000, janela_aberta_ate: agora - 5000 + dia },
+    { solicitacao_id: idDaSolicitacao, modo: 'humano', atendente_email: atendente, modo_desde: agora - 1000, janela_aberta_ate: agora - 1000 + dia },
+  ]);
+});
+
+test('limpeza diária apaga o histórico e os modos "bot" com mais de 30 dias', async (t) => {
+  const env = ambiente();
+  const agora = Date.UTC(2026, 11, 4, 12);
+  t.mock.method(Date, 'now', () => agora);
+  simularRede(t);
+  const velho = agora - 31 * dia;
+  const recente = agora - 29 * dia;
+  for (const [texto, criada] of [['velha', velho], ['recente', recente]]) {
+    await env.DB.prepare("insert into mensagens_whatsapp (numero, autor, texto, criada_em) values (?, 'cliente', ?, ?)").bind(numero, texto, criada).run();
+  }
+  for (const [n, modo, atualizado] of [['1', 'bot', velho], ['2', 'humano', velho], ['3', 'aguardando', velho], ['4', 'bot', recente]]) {
+    await env.DB.prepare('insert into atendimentos (numero, modo, atualizado_em) values (?, ?, ?)').bind(n, modo, atualizado).run();
+  }
+  await worker.scheduled({ cron: '17 6 * * *' }, env);
+  assert.deepEqual(historico(env).map((l) => l.texto), ['recente']);
+  assert.deepEqual(env.DB.linhas('atendimentos').map((a) => a.numero).sort(), ['2', '3', '4']);
 });
