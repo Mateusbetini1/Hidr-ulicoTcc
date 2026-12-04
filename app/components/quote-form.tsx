@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useRef, useState } from 'react';
+import { maskBrazilPhone } from '../lib/phone';
 import { useQuoteChallenge } from './quote-challenge';
 
 type SubmissionState =
@@ -64,7 +65,19 @@ export function QuoteForm() {
       </label>
       <label>
         WhatsApp
-        <input name="phone" type="tel" placeholder="(00) 00000-0000" minLength={8} maxLength={30} required />
+        <input
+          name="phone"
+          type="tel"
+          inputMode="tel"
+          autoComplete="tel-national"
+          placeholder="(14) 99999-9999"
+          minLength={14}
+          maxLength={15}
+          pattern="\(\d{2}\) \d{4,5}-\d{4}"
+          title="Informe o WhatsApp com DDD, por exemplo (14) 99999-9999."
+          onInput={(event) => { event.currentTarget.value = maskBrazilPhone(event.currentTarget.value); }}
+          required
+        />
       </label>
       <label>
         E-mail

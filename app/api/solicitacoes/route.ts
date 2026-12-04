@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { characterCount } from '../../lib/character-count';
 import { parseTriage, triageDescription } from '../../lib/commercial-triage';
 import { verifyQuoteChallenge } from '../../lib/verify-quote-challenge';
+import { isValidBrazilPhone, normalizeBrazilPhone } from '../../lib/phone';
 
 type QuotePayload = {
   name?: unknown;
@@ -60,8 +61,8 @@ export async function POST(request: Request) {
   if (company === null || characterCount(company) > 160) {
     return NextResponse.json({ message: 'Informe um nome de empresa de até 160 caracteres.' }, { status: 400 });
   }
-  if (!phone || phone.length > 30 || !/^\+?[\d ().-]+$/.test(phone) || phone.replace(/\D/g, '').length < 8) {
-    return NextResponse.json({ message: 'Informe um WhatsApp com pelo menos 8 dígitos e até 30 caracteres.' }, { status: 400 });
+  if (!phone || phone.length > 30 || !/^\+?[\d ().-]+$/.test(phone) || !isValidBrazilPhone(phone)) {
+    return NextResponse.json({ message: 'Informe um WhatsApp válido com DDD, por exemplo (14) 99999-9999.' }, { status: 400 });
   }
   if (email === null || email.length > 180 || (email && !/^[a-z\d.!#$%&'*+/=?^_`{|}~-]+@[a-z\d](?:[a-z\d-]*[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]*[a-z\d])?)*$/i.test(email))) {
     return NextResponse.json({ message: 'Informe um e-mail válido de até 180 caracteres.' }, { status: 400 });
@@ -119,7 +120,7 @@ export async function POST(request: Request) {
       p_segredo: quoteSecret,
       p_nome: name,
       p_empresa: company || null,
-      p_whatsapp: phone,
+      p_whatsapp: normalizeBrazilPhone(phone),
       p_email: email || null,
       p_descricao: description,
       p_origem: payload.triage !== undefined ? 'site_triagem' : 'site',

@@ -74,6 +74,7 @@ export function SystemSidebar({ adminEmail }: { adminEmail: string }) {
 
   return (
     <aside className="sidebar">
+      <a className="skip-link" href="#conteudo">Pular para o conteúdo</a>
       <div className="brand">
         <span className="brand-mark">
           <Image src="/logo-wg-mark.png" alt="" width={400} height={125} />

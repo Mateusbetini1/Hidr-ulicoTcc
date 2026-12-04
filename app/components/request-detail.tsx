@@ -12,16 +12,13 @@ import { QuoteBuilder } from './quote-builder';
 import { RequestHistory } from './request-history';
 import { SystemSidebar } from './system-sidebar';
 import { OriginBadge } from './origin-badge';
+import { formatBrazilPhone, whatsappLink } from '../lib/phone';
 
 function formatDate(value: string) {
   return new Intl.DateTimeFormat('pt-BR', {
     dateStyle: 'long',
     timeStyle: 'short',
   }).format(new Date(value));
-}
-
-function onlyDigits(value: string) {
-  return value.replace(/\D/g, '');
 }
 
 export function RequestDetail({
@@ -65,12 +62,13 @@ export function RequestDetail({
     }
   }
 
-  const whatsappUrl = `https://wa.me/55${onlyDigits(initialRequest.whatsapp)}`;
+  const whatsappUrl = whatsappLink(initialRequest.whatsapp);
 
   return (
     <main className="app-shell">
       <SystemSidebar adminEmail={adminEmail} />
       <section className="workspace request-workspace">
+        <span id="conteudo" className="skip-target" tabIndex={-1} />
         <header className="detail-header">
           <div>
             <Link className="back-link" href="/sistema">← Voltar para solicitações</Link>
@@ -113,7 +111,7 @@ export function RequestDetail({
             <h2>{initialRequest.cliente_nome}</h2>
             <dl>
               <div><dt>Empresa</dt><dd>{initialRequest.empresa || 'Não informada'}</dd></div>
-              <div><dt>WhatsApp</dt><dd>{initialRequest.whatsapp}</dd></div>
+              <div><dt>WhatsApp</dt><dd>{formatBrazilPhone(initialRequest.whatsapp)}</dd></div>
               <div><dt>E-mail</dt><dd>{initialRequest.email || 'Não informado'}</dd></div>
               <div><dt>Origem</dt><dd><OriginBadge origem={initialRequest.origem} /></dd></div>
             </dl>

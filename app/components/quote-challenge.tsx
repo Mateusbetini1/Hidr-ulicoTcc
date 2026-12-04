@@ -90,8 +90,8 @@ function QuoteChallenge({ onToken }: { onToken: (token: string) => void }) {
 
   return <div>
     <div ref={container} aria-label="Verificação de segurança" />
-    {failed && <p role="status">Verificação indisponível. <button type="button" onClick={() => {
+    {failed && <p className="challenge-error" role="status">Não foi possível carregar a verificação de segurança. <button type="button" className="link-button" onClick={() => {
       setFailed(false); setAttempt((current) => current + 1);
-    }}>Tentar novamente</button></p>}
+    }}>Tentar de novo</button></p>}
   </div>;
 }

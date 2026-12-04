@@ -3,6 +3,8 @@ import Image from 'next/image';
 import { CommercialDashboard } from '../components/commercial-dashboard';
 import { getAdminEmail } from '../lib/admin-auth';
 
+export const metadata = { title: 'Painel comercial' };
+
 export const dynamic = 'force-dynamic';
 
 export default async function SistemaPage() {

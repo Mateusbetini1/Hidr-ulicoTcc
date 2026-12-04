@@ -5,6 +5,8 @@ import { RequestDetail } from '../../../components/request-detail';
 import { getAdminEmail } from '../../../lib/admin-auth';
 import { Solicitacao, supabaseDashboardRpc } from '../../../lib/supabase-dashboard';
 
+export const metadata = { title: 'Detalhes da solicitação' };
+
 export const dynamic = 'force-dynamic';
 
 export default async function SolicitacaoPage({
