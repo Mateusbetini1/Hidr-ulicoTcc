@@ -9,6 +9,8 @@
   "observability": { "enabled": true },
   "vars": {
     "GEMINI_CHATBOT_MODEL": "gemini-3.5-flash-lite",
+    // Nova tentativa depois de timeout, 429 ou 5xx do principal: outro modelo, com capacidade e cota próprias.
+    "GEMINI_RESERVA_MODEL": "gemini-3.1-flash-lite",
     "WHATSAPP_GRAPH_VERSION": "v25.0",
     // Supabase de homologação. A chave publishable e o segredo do WhatsApp são secrets.
     "SUPABASE_URL": "https://zutnvrnsahmwuvlhhcuy.supabase.co",
