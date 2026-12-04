@@ -51,7 +51,10 @@ No runtime Vinext usado pelo projeto, páginas dinâmicas como `/sistema` podem 
 | --- | --- |
 | Secrets do painel e conexão | `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_DASHBOARD_SECRET`, `AUTH_SESSION_SECRET`, `ADMIN_EMAILS` |
 | Secrets do cadastro | `SUPABASE_QUOTE_SECRET`, `TURNSTILE_SECRET_KEY` |
+| Secret do atendimento pelo WhatsApp | `PAINEL_WHATSAPP_SECRET`, com o mesmo valor do Worker `wg-whatsapp-bot` (veja `infra/cloudflare/whatsapp/README.md`) |
 | Variáveis de texto | `SUPABASE_URL`, `SITE_ORIGIN`, `TURNSTILE_SITE_KEY`, `TURNSTILE_HOSTNAME` |
+
+A aba "Conversa no WhatsApp" do painel chama a API `/painel/` do Worker `wg-whatsapp-bot` pelo servidor do site, com cada chamada assinada por `PAINEL_WHATSAPP_SECRET`. O endereço do Worker fica fixo em `app/lib/whatsapp-worker.ts`. Sem o secret, o restante do painel funciona e a aba avisa que o atendimento pelo WhatsApp não está configurado.
 | Controles com valor `false` no artefato | `AUTH_DEV_BYPASS`, `CHATBOT_AI_ENABLED`, `TRIAGE_AI_ENABLED` |
 
 Configure `AUTH_DEV_BYPASS=false` explicitamente. O código permite o bypass somente fora de produção e com ativação explícita. Login por senha exige conta autorizada no Auth de testes. Use um segredo de sessão independente e a chave administrativa cujo hash foi registrado no banco de homologação. Cadastre segredos como secrets do Worker, fora da configuração versionada e de variáveis públicas.

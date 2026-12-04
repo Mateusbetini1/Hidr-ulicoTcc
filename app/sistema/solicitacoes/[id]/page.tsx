@@ -11,8 +11,10 @@ export const dynamic = 'force-dynamic';
 
 export default async function SolicitacaoPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ aba?: string | string[] }>;
 }) {
   const adminEmail = await getAdminEmail(await headers());
 
@@ -69,5 +71,13 @@ export default async function SolicitacaoPage({
     );
   }
 
-  return <RequestDetail initialRequest={selectedRequest} adminEmail={adminEmail} />;
+  // ?aba=conversa abre direto a conversa do WhatsApp (link do aviso de "aguardando atendente").
+  const { aba } = await searchParams;
+  return (
+    <RequestDetail
+      initialRequest={selectedRequest}
+      adminEmail={adminEmail}
+      initialTab={aba === 'conversa' ? 'conversa' : 'atendimento'}
+    />
+  );
 }
