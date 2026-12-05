@@ -4,6 +4,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import { PainelAvisos } from "./painel-avisos";
 
 function initials(value: string) {
   return value
@@ -99,6 +100,7 @@ export function SystemSidebar({ adminEmail }: { adminEmail: string }) {
           ↗ <span>Ver site</span>
         </Link>
       </nav>
+      <PainelAvisos adminEmail={adminEmail} />
       <div className="profile">
         <span className="avatar">{initials(adminEmail)}</span>
         <span className="profile-details">
