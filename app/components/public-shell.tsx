@@ -1,5 +1,6 @@
 import Image from 'next/image';
 import Link from 'next/link';
+import { PublicMobileMenu } from './public-mobile-menu';
 
 export function PublicHeader() {
   return (
@@ -17,6 +18,7 @@ export function PublicHeader() {
         <Link href="/contato">Contato</Link>
       </nav>
       <Link className="quote-link" href="/contato">Solicitar orçamento</Link>
+      <PublicMobileMenu />
     </header>
     <span id="conteudo" className="skip-target" tabIndex={-1} />
     </>
