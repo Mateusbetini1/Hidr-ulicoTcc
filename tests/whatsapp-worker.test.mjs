@@ -1974,6 +1974,45 @@ test('chave desligada: conversa que ficou em "aguardando" ou "humano" volta para
   }
 });
 
+test('chave desligada: "Assumir" é recusado com erro claro e nada muda; "Devolver ao bot" continua funcionando', async (t) => {
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel });
+  const agora = Date.UTC(2026, 11, 4, 12);
+  t.mock.method(Date, 'now', () => agora);
+  const { chamadas, logs } = simularRede(t);
+  await pedidoNoPainel(env);
+  const conversa = await chamarPainel(env, 'GET', rotaDaSolicitacao('conversa'));
+  assert.equal(conversa.corpo.atendimento_humano, false, 'o painel troca o botão pelo aviso');
+
+  const recusa = await chamarPainel(env, 'POST', rotaDaSolicitacao('assumir'), { atendente_email: atendente });
+  assert.deepEqual(recusa, {
+    status: 409, corpo: { erro: 'atendimento_humano_desligado', mensagem: 'O atendimento humano está desligado no momento.' },
+  });
+  assert.equal(atendimentoDe(env), undefined, 'nada muda no D1');
+  assert.equal(historico(env).length, 0);
+  assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_assumir_recusado')[1], {
+    contato: '***0000', motivo: 'atendimento_humano_desligado',
+  });
+
+  // Conversa que ficou com um atendente (de antes de desligar a chave): devolver funciona.
+  await env.DB.prepare(
+    "insert into atendimentos (numero, modo, atendente_email, modo_desde, pausa_apos_mensagem, atualizado_em) values (?, 'humano', ?, ?, 0, ?)",
+  ).bind(numero, atendente, agora - 60_000, agora - 60_000).run();
+  const devolvida = await chamarPainel(env, 'POST', rotaDaSolicitacao('devolver'), { atendente_email: atendente });
+  assert.deepEqual([devolvida.status, devolvida.corpo.modo], [200, 'bot']);
+  assert.equal(atendimentoDe(env).modo, 'bot');
+  assert.equal(chamadas.enviadas.length + chamadas.gemini.length, 0);
+  t.mock.restoreAll();
+
+  // Chave ligada: a conversa informa e o "Assumir" funciona como antes.
+  const ligado = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel, ATENDIMENTO_HUMANO: 'ligado' });
+  simularRede(t);
+  await pedidoNoPainel(ligado);
+  assert.equal((await chamarPainel(ligado, 'GET', rotaDaSolicitacao('conversa'))).corpo.atendimento_humano, true);
+  assert.deepEqual(await chamarPainel(ligado, 'POST', rotaDaSolicitacao('assumir'), { atendente_email: atendente }), {
+    status: 200, corpo: { modo: 'humano', atendente_email: atendente },
+  });
+});
+
 test('atendente assume enquanto o Gemini responde: a resposta do bot é descartada', async (t) => {
   const env = ambiente();
   const { chamadas, logs } = simularRede(t, {

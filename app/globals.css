@@ -2771,6 +2771,15 @@ img.catalog-image {
 .conversation-actions .secondary-button {
   min-height: 42px;
 }
+.conversation-off {
+  margin: 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--navy);
+  background: #edf0f6;
+  color: var(--navy);
+  font-size: 14px;
+  font-weight: 650;
+}
 .conversation-actions button:disabled,
 .chat-composer button:disabled {
   cursor: not-allowed;

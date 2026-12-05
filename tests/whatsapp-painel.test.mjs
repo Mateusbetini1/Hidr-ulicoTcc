@@ -132,6 +132,14 @@ test('assumir e devolver mandam o e-mail da sessão', async (t) => {
   assert.equal(chamadas.length, 2);
 });
 
+test('assumir com o atendimento humano desligado: o 409 do Worker chega com a mensagem para a tela', async (t) => {
+  const { pedir } = await cenario(t, {
+    worker: () => Response.json({ erro: 'atendimento_humano_desligado', mensagem: 'O atendimento humano está desligado no momento.' }, { status: 409 }),
+  });
+  const r = await assumir.POST(pedir(`/api/painel/solicitacoes/${id}/conversa/assumir`, { metodo: 'POST' }), params());
+  assert.deepEqual([r.status, await r.json()], [409, { message: 'O atendimento humano está desligado no momento.', erro: 'atendimento_humano_desligado' }]);
+});
+
 test('mensagem do atendente: valida texto e chave, usa o e-mail da sessão e repassa janela fechada e recusa', async (t) => {
   let resposta = () => Response.json({ mensagem: { id: 7, autor: 'atendente', entrega: 'enviada' }, repetida: false });
   const { chamadas, pedir } = await cenario(t, { worker: () => resposta() });

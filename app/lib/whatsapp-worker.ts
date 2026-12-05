@@ -27,6 +27,8 @@ export type ConversaWhatsapp = {
   atendente_email: string | null;
   modo_desde: number | null;
   janela_aberta_ate: number | null;
+  // Chave ATENDIMENTO_HUMANO do Worker; desligada, o painel não oferece "Assumir conversa".
+  atendimento_humano?: boolean;
   mensagens: MensagemWhatsapp[];
   mais: boolean;
 };
