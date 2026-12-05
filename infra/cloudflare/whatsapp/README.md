@@ -116,8 +116,15 @@ devolvê-la ao bot. A migração `migrations/0007_atendimento_humano.sql` cria:
 
 Comportamento:
 
-- Nos modos `aguardando` e `humano`, a mensagem do cliente só entra no histórico: o bot não
-  responde nada, nem a "cancelar" ou "reiniciar" (log `whatsapp_mensagem_para_atendente`).
+- Com a chave ligada, nos modos `aguardando` e `humano`, a mensagem do cliente só entra no
+  histórico: o bot não responde nada, nem a "cancelar" ou "reiniciar" (log
+  `whatsapp_mensagem_para_atendente`).
+- Com a chave desligada, uma conversa que ficou em `aguardando` ou `humano` (por exemplo, de antes
+  de desligar a chave, ou assumida pelo painel) volta para o modo `bot` na próxima mensagem do
+  cliente, que é atendida normalmente pelo bot (log `whatsapp_conversa_volta_ao_bot`, motivo
+  `atendimento_humano_desligado`; o histórico registra a volta). As mensagens trocadas durante a
+  pausa não entram no contexto do Gemini, ao contrário do "Devolver ao bot" do painel. Um aviso
+  por e-mail pendente é cancelado pelo cron.
   O modo é conferido de novo antes de cada resposta do bot; se um atendente assumiu durante a
   consulta ao Gemini, a resposta é descartada (log `whatsapp_resposta_descartada`).
 - Com `ATENDIMENTO_HUMANO = "ligado"`, o pedido de atendente encerra a triagem com

@@ -1909,12 +1909,32 @@ async function responder(recebida: Recebida, env: Env, inicio = Date.now()): Pro
   return 'ok';
 }
 
+// Volta a conversa para o bot quando o atendimento humano está desligado. Um aviso por e-mail
+// pendente é cancelado pelo próprio processarAviso, que confere o modo antes de cada tentativa.
+async function voltarAoBot(db: D1Database, numero: string, modoAnterior: Modo, agora: number) {
+  const r = await db.prepare(
+    "update atendimentos set modo = 'bot', atendente_email = null, modo_desde = ?, pausa_apos_mensagem = null, atualizado_em = ? " +
+    "where numero = ? and modo <> 'bot'",
+  ).bind(agora, agora, numero).run();
+  if (r.meta.changes !== 1) return;
+  await registrarNoHistorico(db, { numero, autor: 'sistema', texto: 'Atendimento humano desligado: a conversa voltou para o bot.' });
+  console.info('whatsapp_conversa_volta_ao_bot', {
+    contato: mascarar(numero), modoAnterior, motivo: 'atendimento_humano_desligado',
+  });
+}
+
 async function atender(recebida: Recebida, env: Env, inicio: number) {
   if (!(await registrarMensagem(env.DB, recebida.mensagemId))) return;
   // Conversa aguardando atendente ou com um atendente: a mensagem só entra no histórico. Nem
   // "cancelar" nem "reiniciar" são atendidos pelo bot até a conversa voltar para ele.
   const agora = Date.now();
-  const modo = await registrarRecebida(env.DB, recebida, agora);
+  let modo = await registrarRecebida(env.DB, recebida, agora);
+  // Com o atendimento humano desligado, uma conversa que ficou em 'aguardando' ou 'humano' (de antes
+  // de desligar a chave) volta para o bot, e a mensagem é atendida normalmente.
+  if (modo !== 'bot' && !atendimentoHumanoLigado(env)) {
+    await voltarAoBot(env.DB, recebida.de, modo, agora);
+    modo = 'bot';
+  }
   if (modo !== 'bot') {
     console.info('whatsapp_mensagem_para_atendente', { contato: mascarar(recebida.de), modo });
     if (modo === 'aguardando' && atendimentoHumanoLigado(env)) await responderComCortesia(env, recebida.de, agora);

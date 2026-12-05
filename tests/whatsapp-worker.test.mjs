@@ -1900,9 +1900,9 @@ test('status de entrega atualizam a mensagem enviada sem voltar o estado; a falh
   assert.deepEqual([ultima.autor, ultima.entrega, ultima.erro, ultima.wamid], ['bot', 'falhou', 'HTTP 400 código 131030', null]);
 });
 
-test('conversa com atendente ou aguardando: o bot não responde, nem a "cancelar" ou "reiniciar"', async (t) => {
+test('chave ligada, conversa com atendente ou aguardando: o bot não responde, nem a "cancelar" ou "reiniciar"', async (t) => {
   for (const modo of ['humano', 'aguardando']) {
-    const env = ambiente();
+    const env = ambiente({ ATENDIMENTO_HUMANO: 'ligado' });
     let agora = Date.UTC(2026, 11, 4, 12);
     t.mock.method(Date, 'now', () => agora);
     const { chamadas, logs } = simularRede(t);
@@ -1912,13 +1912,64 @@ test('conversa com atendente ou aguardando: o bot não responde, nem a "cancelar
       await enviarMensagem(env, `wamid.${i}`, body);
     }
     await postarMensagem(env, { id: 'wamid.audio', from: numero, type: 'audio', audio: { id: 'midia' } });
-    assert.equal(chamadas.gemini.length + chamadas.enviadas.length, 0, modo);
-    assert.deepEqual(historico(env).map((l) => [l.autor, l.texto]), [
-      ['cliente', 'oi'], ['cliente', 'cancelar'], ['cliente', 'reiniciar'], ['cliente', 'quero falar com alguém'], ['cliente', '[áudio]'],
+    assert.equal(chamadas.gemini.length, 0, modo);
+    // Aguardando, só a cortesia (no máximo uma a cada 2 horas); com atendente, nada.
+    assert.deepEqual(chamadas.enviadas.map((e) => e.texto), modo === 'aguardando' ? ['Um atendente já foi avisado e vai responder por aqui.'] : [], modo);
+    assert.deepEqual(historico(env).filter((l) => l.autor === 'cliente').map((l) => l.texto), [
+      'oi', 'cancelar', 'reiniciar', 'quero falar com alguém', '[áudio]',
     ]);
     assert.equal(atendimentoDe(env).modo, modo);
     assert.equal(atendimentoDe(env).ultima_mensagem_cliente_em, agora);
     assert.equal(logs.info.filter(([evento]) => evento === 'whatsapp_mensagem_para_atendente').length, 5);
+    t.mock.restoreAll();
+  }
+});
+
+test('chave desligada: conversa que ficou em "aguardando" ou "humano" volta para o bot e a mensagem é atendida normalmente', async (t) => {
+  for (const modo of ['aguardando', 'humano']) {
+    // Com os secrets do Resend, para conferir que o aviso pendente de antes não manda e-mail.
+    const env = ambiente(avisoPorEmail);
+    let agora = Date.UTC(2026, 11, 4, 12);
+    t.mock.method(Date, 'now', () => agora);
+    const { chamadas, logs } = simularRede(t);
+    await env.DB.prepare(
+      'insert into atendimentos (numero, modo, atendente_email, modo_desde, pausa_apos_mensagem, cortesia_enviada_em, ' +
+      'aviso_estado, aviso_chave, aviso_proxima_em, atualizado_em) values (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)',
+    ).bind(
+      numero, modo, modo === 'humano' ? atendente : null, agora - 60 * 60_000, modo === 'aguardando' ? agora - 60 * 60_000 : null,
+      modo === 'aguardando' ? 'pendente' : null, modo === 'aguardando' ? randomUUID() : null, modo === 'aguardando' ? agora + 60_000 : null,
+      agora - 60 * 60_000,
+    ).run();
+
+    await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+    assert.equal(chamadas.gemini.length, 1, modo);
+    assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Qual a aplicação do cilindro?'], modo);
+    const atendimento = atendimentoDe(env);
+    assert.deepEqual(
+      [atendimento.modo, atendimento.atendente_email, atendimento.modo_desde, atendimento.pausa_apos_mensagem],
+      ['bot', null, agora, null], modo,
+    );
+    assert.deepEqual(historico(env).map((l) => [l.autor, l.texto]), [
+      ['cliente', 'Preciso reformar um cilindro'],
+      ['sistema', 'Atendimento humano desligado: a conversa voltou para o bot.'],
+      ['bot', 'Qual a aplicação do cilindro?'],
+    ], modo);
+    assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_conversa_volta_ao_bot')[1], {
+      contato: '***0000', modoAnterior: modo, motivo: 'atendimento_humano_desligado',
+    });
+    assert.ok(!logs.info.some(([evento]) => evento === 'whatsapp_mensagem_para_atendente'), modo);
+
+    // A mensagem seguinte segue com o bot, sem novo registro de volta.
+    agora += 60_000;
+    await enviarMensagem(env, 'wamid.2', 'É para uma prensa');
+    assert.equal(chamadas.enviadas.length, 2, modo);
+    assert.equal(logs.info.filter(([evento]) => evento === 'whatsapp_conversa_volta_ao_bot').length, 1, modo);
+
+    // O aviso por e-mail que ficou pendente é cancelado pelo cron, sem envio.
+    agora += 5 * 60_000;
+    await cronDaFila(env);
+    assert.equal(chamadas.emails.length, 0, modo);
+    if (modo === 'aguardando') assert.equal(atendimentoDe(env).aviso_estado, 'cancelado');
     t.mock.restoreAll();
   }
 });
@@ -2117,15 +2168,7 @@ test('aguardando atendente: cortesia no máximo a cada 2 horas, só com a chave 
   agora += 3 * 60 * 60 * 1000;
   await enviarMensagem(env, 'wamid.8', 'oi de novo');
   assert.equal(chamadas.enviadas.length, 3);
-  t.mock.restoreAll();
-
-  // Chave desligada: aguardando fica em silêncio.
-  const desligado = ambiente();
-  const rede = simularRede(t);
-  await desligado.DB.prepare("insert into atendimentos (numero, modo, atualizado_em) values (?, 'aguardando', ?)").bind(numero, Date.now()).run();
-  await enviarMensagem(desligado, 'wamid.1', 'oi');
-  assert.equal(rede.chamadas.enviadas.length, 0);
-  assert.equal(atendimentoDe(desligado).cortesia_enviada_em, null);
+  // Com a chave desligada, não há cortesia: a conversa volta para o bot (teste próprio).
 });
 
 test('API do painel: sem segredo, sem assinatura, assinatura vencida ou de outro pedido recebe 401', async (t) => {
@@ -2164,7 +2207,7 @@ test('API do painel: sem segredo, sem assinatura, assinatura vencida ou de outro
 });
 
 test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o que foi dito na pausa', async (t) => {
-  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel });
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel, ATENDIMENTO_HUMANO: 'ligado' });
   let agora = Date.UTC(2026, 11, 4, 12);
   t.mock.method(Date, 'now', () => agora);
   const { chamadas } = simularRede(t);
@@ -2251,7 +2294,7 @@ test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o 
 });
 
 test('mensagem do atendente: só com a conversa assumida e dentro da janela de 24 horas', async (t) => {
-  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel });
+  const env = ambiente({ PAINEL_WHATSAPP_SECRET: segredoDoPainel, ATENDIMENTO_HUMANO: 'ligado' });
   let agora = Date.UTC(2026, 11, 4, 12);
   t.mock.method(Date, 'now', () => agora);
   let graph = () => Response.json({ messages: [{ id: `wamid.${randomUUID()}` }] });
