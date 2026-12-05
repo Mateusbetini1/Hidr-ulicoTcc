@@ -1,8 +1,10 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  assinarAvisos,
   avisosLigados,
+  avisosLigadosNoServidor,
   notificar,
   pedirPermissaoDeNotificacao,
   prepararSom,
@@ -35,16 +37,16 @@ function emSegundoPlano() {
 }
 
 export function PainelAvisos({ adminEmail }: { adminEmail: string }) {
-  const [ligado, setLigado] = useState(false);
+  // Preferência salva no navegador; no servidor (e na hidratação), sempre desligado.
+  const ligado = useSyncExternalStore(assinarAvisos, avisosLigados, avisosLigadosNoServidor);
   const [anuncio, setAnuncio] = useState('');
-  const ligadoRef = useRef(false);
+  // O ciclo de consultas e o destravamento do som leem a preferência por aqui, sem reiniciar.
+  const ligadoRef = useRef(ligado);
   const anteriores = useRef<Map<string, Situacao> | null>(null);
 
   useEffect(() => {
-    const salvo = avisosLigados();
-    ligadoRef.current = salvo;
-    setLigado(salvo);
-  }, []);
+    ligadoRef.current = ligado;
+  }, [ligado]);
 
   // Depois de recarregar, o primeiro clique ou tecla na página libera o som de novo.
   useEffect(() => {
@@ -152,14 +154,12 @@ export function PainelAvisos({ adminEmail }: { adminEmail: string }) {
   async function alternar() {
     if (ligado) {
       ligadoRef.current = false;
-      setLigado(false);
       salvarAvisos(false);
       setAnuncio('Avisos sonoros desligados.');
       return;
     }
     prepararSom();
     ligadoRef.current = true;
-    setLigado(true);
     salvarAvisos(true);
     void tocarSom('mensagem');
     const permissao = await pedirPermissaoDeNotificacao();

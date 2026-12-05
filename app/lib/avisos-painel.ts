@@ -3,10 +3,17 @@
 // no botão de ligar os avisos e no primeiro clique depois de recarregar.
 
 const chavePreferencia = 'wg-avisos-painel';
+// Avisa os componentes desta aba quando a preferência muda (o evento "storage" só chega às outras abas).
+const eventoDaPreferencia = 'wg-avisos-painel-mudou';
 
 export type TipoAviso = 'aguardando' | 'mensagem';
 
+// Sem armazenamento (modo privado): a escolha fica só na memória, até recarregar a página.
+let preferenciaEmMemoria: boolean | null = null;
+
+// Leitura da preferência para o useSyncExternalStore.
 export function avisosLigados() {
+  if (preferenciaEmMemoria !== null) return preferenciaEmMemoria;
   try {
     return window.localStorage.getItem(chavePreferencia) === 'ligado';
   } catch {
@@ -14,12 +21,33 @@ export function avisosLigados() {
   }
 }
 
+// No servidor, os avisos estão sempre desligados (a preferência fica no navegador).
+export function avisosLigadosNoServidor() {
+  return false;
+}
+
+export function assinarAvisos(aoMudar: () => void) {
+  const naOutraAba = (evento: StorageEvent) => {
+    if (evento.key !== null && evento.key !== chavePreferencia) return;
+    preferenciaEmMemoria = null;
+    aoMudar();
+  };
+  window.addEventListener('storage', naOutraAba);
+  window.addEventListener(eventoDaPreferencia, aoMudar);
+  return () => {
+    window.removeEventListener('storage', naOutraAba);
+    window.removeEventListener(eventoDaPreferencia, aoMudar);
+  };
+}
+
 export function salvarAvisos(ligado: boolean) {
   try {
     window.localStorage.setItem(chavePreferencia, ligado ? 'ligado' : 'desligado');
+    preferenciaEmMemoria = null;
   } catch {
-    // Sem armazenamento (modo privado): a escolha vale só até recarregar a página.
+    preferenciaEmMemoria = ligado;
   }
+  window.dispatchEvent(new Event(eventoDaPreferencia));
 }
 
 let contexto: AudioContext | null = null;
