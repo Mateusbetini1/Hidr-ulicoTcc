@@ -137,13 +137,15 @@ Comportamento:
   "Cliente aguardando atendente no WhatsApp — {empresa ou nome}", nome, empresa, só o final do
   número, o horário (Brasília), o resumo do pedido e o link
   `{PAINEL_ORIGEM}/sistema/solicitacoes/{id}?aba=conversa`.
-  - Pedido de atendente **depois do encerramento**: não há solicitação nova, então o aviso sai na
-    hora (log `whatsapp_aviso_email_enviado`). Se o pedido ainda não chegou ao painel, espera o
-    link por até 10 minutos e depois sai sem ele.
-  - Pedido de atendente que **encerra a triagem**: a solicitação nova já gera o e-mail "Nova
-    solicitação", cuja descrição passa a dizer "Cliente aguardando atendente nesta conversa do
-    WhatsApp (bot pausado)."; o aviso fica `coberto`. Se a solicitação não for criada em 10
-    minutos, o aviso sai pelo cron, sem link.
+  - O aviso sai **na hora** em todo pedido de atendente (log `whatsapp_aviso_email_enviado`). Se o
+    pedido ainda não tem solicitação no painel, sai sem o link, com "procure pelo final do número".
+  - Pedido de atendente **depois do encerramento**: não há solicitação nova; o link é o da
+    solicitação do pedido encerrado.
+  - Pedido de atendente que **encerra a triagem**: mensagem ao cliente, primeira tentativa de criar
+    a solicitação no Supabase e, logo em seguida, o aviso, já com o link. Se a criação falhar, o
+    aviso sai assim mesmo, sem o link, e a solicitação segue pela fila. O e-mail "Nova solicitação"
+    também sai (são dois e-mails nesse caso), e a descrição dela diz "Cliente aguardando atendente
+    nesta conversa do WhatsApp (bot pausado)."
   - Nada sai se a conversa já foi assumida ou devolvida ao bot (`cancelado`), conferido antes de
     cada tentativa. No máximo um e-mail a cada 30 minutos por número: uma nova entrada antes disso
     espera o intervalo e só sai se ninguém tiver assumido.
