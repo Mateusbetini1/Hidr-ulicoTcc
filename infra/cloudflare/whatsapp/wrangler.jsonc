@@ -15,7 +15,10 @@
     // Supabase de homologação. A chave publishable e o segredo do WhatsApp são secrets.
     "SUPABASE_URL": "https://zutnvrnsahmwuvlhhcuy.supabase.co",
     // "ligado": o pedido de atendente pausa o bot até um atendente assumir e devolver a conversa pelo painel.
-    "ATENDIMENTO_HUMANO": "desligado"
+    "ATENDIMENTO_HUMANO": "desligado",
+    // Endereço do site (painel) para o link da conversa no e-mail de "aguardando atendente". Vazio:
+    // o e-mail sai sem o link. A chave do Resend, o remetente e o destinatário são secrets.
+    "PAINEL_ORIGEM": ""
   },
   "d1_databases": [
     {
