@@ -41,6 +41,20 @@ const statusPorAviso = 10;
 const foraDaJanela = 131047;
 // Intervalo mínimo entre duas respostas de cortesia enquanto a conversa aguarda atendente.
 const intervaloDaCortesiaMs = 2 * 60 * 60 * 1000;
+// Aviso por e-mail à equipe (Resend) quando a conversa entra em 'aguardando'. Quando o pedido de
+// atendente criou uma solicitação nova, o e-mail dela já avisa: o aviso só sai se a solicitação não
+// for criada em 10 minutos (o mesmo prazo vale para esperar o link da solicitação). No máximo um
+// e-mail a cada 30 minutos por número; até 3 tentativas, a cada 5 minutos, pela fila do cron.
+const resendUrl = 'https://api.resend.com/emails';
+const resendTimeoutMs = 5_000;
+const esperaPelaSolicitacaoMs = 10 * 60 * 1000;
+const intervaloEntreAvisosMs = 30 * 60 * 1000;
+const esperaDoAvisoMs = 5 * 60 * 1000;
+const tentativasDoAviso = 3;
+// Uma execução interrompida no meio do envio libera o aviso depois disso (mesma chave do Resend).
+const reservaDoAvisoMs = 2 * 60 * 1000;
+// Avisos por execução do cron: com os pedidos da fila, cabe no limite de 50 consultas ao D1.
+const avisosPorCron = 1;
 const servicos = ['fabricacao', 'manutencao', 'reforma', 'nao_sei'] as const;
 const camposTexto = ['aplicacao', 'quantidade', 'medidas', 'problema', 'prazoDesejado'] as const;
 const comandoReiniciar = /^(reiniciar|recomeçar|recomecar|nova conversa)$/i;
@@ -248,6 +262,12 @@ interface Env {
   PAINEL_WHATSAPP_SECRET?: string;
   // 'ligado': o pedido de atendente pausa o bot e deixa a conversa aguardando um atendente no painel.
   ATENDIMENTO_HUMANO?: string;
+  // Aviso por e-mail da conversa aguardando atendente. Sem os três secrets, o aviso fica desativado.
+  RESEND_API_KEY?: string;
+  WG_NOTIFICACAO_REMETENTE?: string;
+  WG_NOTIFICACAO_DESTINATARIO?: string;
+  // Endereço do site (painel), para o link da conversa no e-mail. Vazio: o e-mail sai sem o link.
+  PAINEL_ORIGEM?: string;
 }
 
 type Servico = (typeof servicos)[number];
@@ -866,15 +886,220 @@ async function registrarRecebida(db: D1Database, recebida: Recebida, agora: numb
 }
 
 // Pedido de atendente com o atendimento humano ligado: o bot pausa depois do encerramento. Uma
-// conversa que um atendente já assumiu continua com ele.
-async function aguardarAtendente(db: D1Database, numero: string, agora: number) {
+// conversa que um atendente já assumiu continua com ele. Cada entrada em 'aguardando' cria um aviso
+// por e-mail pendente, com uma chave nova do Resend (veja processarAviso).
+async function aguardarAtendente(
+  db: D1Database, numero: string, agora: number, aviso: { pedidoId: number | null; solicitacaoNova: boolean },
+) {
   const r = await db.prepare(
     "update atendimentos set modo = 'aguardando', atendente_email = null, modo_desde = ?, atualizado_em = ?, " +
-    "pausa_apos_mensagem = coalesce((select max(id) from mensagens_whatsapp where numero = ?), 0) where numero = ? and modo = 'bot'",
-  ).bind(agora, agora, numero, numero).run();
-  if (r.meta.changes !== 1) return;
+    'pausa_apos_mensagem = coalesce((select max(id) from mensagens_whatsapp where numero = ?), 0), ' +
+    "aviso_estado = 'pendente', aviso_chave = ?, aviso_pedido_id = ?, aviso_solicitacao_nova = ?, aviso_desde = ?, " +
+    'aviso_tentativas = 0, aviso_proxima_em = ?, aviso_reservado_ate = null, aviso_conteudo = null, aviso_erro = null, ' +
+    "aviso_resend_id = null where numero = ? and modo = 'bot'",
+  ).bind(agora, agora, numero, crypto.randomUUID(), aviso.pedidoId, aviso.solicitacaoNova ? 1 : 0, agora, agora, numero).run();
+  if (r.meta.changes !== 1) return false;
   await registrarNoHistorico(db, { numero, autor: 'sistema', texto: 'O cliente pediu atendimento. A conversa aguarda um atendente.' });
   console.info('whatsapp_aguardando_atendente', { contato: mascarar(numero) });
+  return true;
+}
+
+type LinhaAviso = {
+  modo: Modo; aviso_estado: string | null; aviso_chave: string | null; aviso_pedido_id: number | null;
+  aviso_solicitacao_nova: number; aviso_desde: number | null; aviso_tentativas: number;
+  aviso_proxima_em: number | null; aviso_reservado_ate: number | null; aviso_conteudo: string | null;
+  modo_desde: number | null; ultimo_aviso_em: number | null;
+};
+type PedidoDoAviso = {
+  id: number; triagem: string; nome_perfil: string | null; empresa: string | null;
+  solicitacao_id: string | null; observacoes: number;
+};
+type EmailDoAviso = { subject: string; text: string };
+
+// Configuração do Resend: os três secrets precisam estar presentes e válidos.
+function configuracaoDoAviso(env: Env) {
+  const chave = (env.RESEND_API_KEY ?? '').trim();
+  const remetente = (env.WG_NOTIFICACAO_REMETENTE ?? '').trim();
+  const destinatario = (env.WG_NOTIFICACAO_DESTINATARIO ?? '').trim();
+  const valida = chave.startsWith('re_') && remetente.length > 0 && remetente.length <= 320 && !/[\r\n]/.test(remetente) &&
+    destinatario.length <= 254 && /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(destinatario);
+  return valida ? { chave, remetente, destinatario } : null;
+}
+
+// Origem do painel para o link da conversa: https (ou http://localhost, no teste local), sem caminho.
+function origemDoPainel(env: Env) {
+  const origem = (env.PAINEL_ORIGEM ?? '').trim().replace(/\/+$/, '');
+  return /^(?:https:\/\/[a-z0-9.-]+|http:\/\/localhost)(?::\d{1,5})?$/i.test(origem) ? origem : null;
+}
+
+// Horário de Brasília (UTC-3, sem horário de verão desde 2019), no formato 04/12 15:07.
+function horarioDeBrasilia(instante: number) {
+  const d = new Date(instante - 3 * 60 * 60 * 1000);
+  const dois = (n: number) => String(n).padStart(2, '0');
+  return `${dois(d.getUTCDate())}/${dois(d.getUTCMonth() + 1)} ${dois(d.getUTCHours())}:${dois(d.getUTCMinutes())}`;
+}
+
+// E-mail do aviso: só o final do número, o resumo do pedido e o link da aba Conversa no painel.
+function emailDoAviso(numero: string, desde: number, pedido: PedidoDoAviso | null, origem: string | null): EmailDoAviso {
+  const nome = nomeDoCliente(pedido?.nome_perfil ?? null);
+  const empresa = pedido?.empresa ? limparValor(pedido.empresa).replace(/\p{C}/gu, ' ').trim() || null : null;
+  const triagem = pedido ? lerConversa({ triagem: pedido.triagem, mensagens: '[]' } as LinhaConversa).triagem : null;
+  const solicitacao = pedido?.solicitacao_id && /^[0-9a-f-]{36}$/i.test(pedido.solicitacao_id) ? pedido.solicitacao_id : null;
+  const link = origem && solicitacao ? `${origem}/sistema/solicitacoes/${solicitacao}?aba=conversa` : null;
+  return {
+    subject: `Cliente aguardando atendente no WhatsApp — ${empresa ?? nome}`.replace(/\s+/g, ' ').slice(0, 200),
+    text: [
+      'Um cliente pediu para falar com um atendente pelo WhatsApp. O bot está pausado até alguém assumir a conversa no painel.',
+      '',
+      `Cliente: ${nome}`,
+      `Empresa: ${empresa ?? 'Não informada'}`,
+      `WhatsApp: final ${numero.slice(-4)}`,
+      `Aguardando desde: ${horarioDeBrasilia(desde)} (horário de Brasília)`,
+      '',
+      'Resumo do pedido:',
+      triagem ? resumo(triagem) : 'Sem pedido registrado.',
+      ...(pedido && pedido.observacoes > 0 ? [`Informações adicionais enviadas depois do pedido: ${pedido.observacoes}`] : []),
+      '',
+      link
+        ? `Abrir a conversa: ${link}`
+        : 'Abra o painel comercial e procure pelo final do número para assumir a conversa.',
+      '',
+      'Enquanto ninguém assumir, o cliente recebe no máximo um aviso automático a cada 2 horas.',
+    ].join('\n'),
+  };
+}
+
+async function enviarEmail(
+  config: NonNullable<ReturnType<typeof configuracaoDoAviso>>, chave: string, email: EmailDoAviso,
+): Promise<{ ok: true; id: string | null } | { ok: false; definitivo: boolean; erro: string }> {
+  try {
+    const resposta = await fetch(resendUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.chave}`, 'Content-Type': 'application/json', 'Idempotency-Key': chave },
+      body: JSON.stringify({ from: config.remetente, to: [config.destinatario], subject: email.subject, text: email.text }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(resendTimeoutMs),
+    });
+    const corpo: unknown = await resposta.json().catch(() => null);
+    if (resposta.ok) return { ok: true, id: isObject(corpo) && typeof corpo.id === 'string' ? corpo.id.slice(0, 128) : null };
+    // 429, 409 (pedido simultâneo com a mesma chave) e 5xx são momentâneos; os demais, definitivos.
+    const momentaneo = resposta.status === 429 || resposta.status === 409 || resposta.status >= 500;
+    return { ok: false, definitivo: !momentaneo, erro: `HTTP ${resposta.status}` };
+  } catch {
+    return { ok: false, definitivo: false, erro: 'resend_indisponivel' };
+  }
+}
+
+// Processa o aviso pendente de um número: chamado logo depois da entrada em 'aguardando' e pela
+// fila do cron. Conferido a cada vez: a conversa precisa continuar em 'aguardando'.
+async function processarAviso(env: Env, numero: string, agora: number) {
+  const db = env.DB;
+  const contato = mascarar(numero);
+  const a = await db.prepare(
+    'select modo, modo_desde, aviso_estado, aviso_chave, aviso_pedido_id, aviso_solicitacao_nova, aviso_desde, ' +
+    'aviso_tentativas, aviso_proxima_em, aviso_reservado_ate, aviso_conteudo, ultimo_aviso_em from atendimentos where numero = ?',
+  ).bind(numero).first<LinhaAviso>();
+  if (!a?.aviso_chave) return;
+  const chave = a.aviso_chave;
+  const reservaVencida = a.aviso_estado === 'enviando' && (a.aviso_reservado_ate ?? 0) <= agora;
+  if (!reservaVencida && (a.aviso_estado !== 'pendente' || (a.aviso_proxima_em ?? 0) > agora)) return;
+  // Todas as gravações valem só para este aviso (a mesma chave).
+  const gravar = (campos: string, ...valores: unknown[]) => db.prepare(
+    `update atendimentos set ${campos} where numero = ? and aviso_chave = ?`,
+  ).bind(...valores, numero, chave).run();
+
+  if (a.modo !== 'aguardando') {
+    await gravar("aviso_estado = 'cancelado', aviso_proxima_em = null");
+    console.info('whatsapp_aviso_email_cancelado', { contato, modo: a.modo });
+    return;
+  }
+  const config = configuracaoDoAviso(env);
+  if (!config) {
+    await gravar("aviso_estado = 'desativado', aviso_proxima_em = null");
+    console.warn('whatsapp_aviso_email_desativado', { contato });
+    return;
+  }
+  if (a.aviso_tentativas >= tentativasDoAviso) {
+    await gravar("aviso_estado = 'falhou', aviso_proxima_em = null, aviso_erro = coalesce(aviso_erro, 'reserva_expirada')");
+    console.error('whatsapp_aviso_email_falhou', { contato, erro: 'reserva_expirada', tentativas: a.aviso_tentativas });
+    return;
+  }
+
+  let email: EmailDoAviso | null = null;
+  try {
+    const salvo: unknown = a.aviso_conteudo ? JSON.parse(a.aviso_conteudo) : null;
+    if (isObject(salvo) && typeof salvo.subject === 'string' && typeof salvo.text === 'string') email = { subject: salvo.subject, text: salvo.text };
+  } catch {
+    email = null;
+  }
+  // Primeira tentativa: decide se o aviso sai (e com qual conteúdo), espera ou já foi coberto.
+  if (!email) {
+    const pedido = a.aviso_pedido_id === null ? null : await db.prepare(
+      'select p.id, p.triagem, p.nome_perfil, p.empresa, p.solicitacao_id, ' +
+      '(select count(*) from observacoes_pedido o where o.pedido_id = p.id) as observacoes from pedidos p where p.id = ?',
+    ).bind(a.aviso_pedido_id).first<PedidoDoAviso>();
+    const desde = a.aviso_desde ?? agora;
+    if (a.aviso_solicitacao_nova && pedido?.solicitacao_id) {
+      await gravar("aviso_estado = 'coberto', aviso_proxima_em = null");
+      console.info('whatsapp_aviso_email_coberto', { contato });
+      return;
+    }
+    // Espera a solicitação (para o link ou para o e-mail dela) por até 10 minutos.
+    if (!pedido?.solicitacao_id && agora - desde < esperaPelaSolicitacaoMs) {
+      await gravar("aviso_estado = 'pendente', aviso_proxima_em = ?", desde + esperaPelaSolicitacaoMs);
+      console.info('whatsapp_aviso_email_adiado', { contato, motivo: 'solicitacao' });
+      return;
+    }
+    if (a.ultimo_aviso_em !== null && agora - a.ultimo_aviso_em < intervaloEntreAvisosMs) {
+      await gravar("aviso_estado = 'pendente', aviso_proxima_em = ?", a.ultimo_aviso_em + intervaloEntreAvisosMs);
+      console.info('whatsapp_aviso_email_adiado', { contato, motivo: 'intervalo' });
+      return;
+    }
+    email = emailDoAviso(numero, a.modo_desde ?? desde, pedido, origemDoPainel(env));
+  }
+
+  // Reserva antes do envio: duas execuções simultâneas não mandam dois e-mails.
+  const reservado = await db.prepare(
+    "update atendimentos set aviso_estado = 'enviando', aviso_tentativas = aviso_tentativas + 1, aviso_reservado_ate = ?, " +
+    "aviso_conteudo = ?, aviso_proxima_em = null where numero = ? and aviso_chave = ? and modo = 'aguardando' and " +
+    "(aviso_estado = 'pendente' or (aviso_estado = 'enviando' and aviso_reservado_ate <= ?))",
+  ).bind(agora + reservaDoAvisoMs, JSON.stringify(email), numero, chave, agora).run();
+  if (reservado.meta.changes !== 1) return;
+  const tentativa = a.aviso_tentativas + 1;
+  const resultado = await enviarEmail(config, chave, email);
+  if (resultado.ok) {
+    await gravar(
+      "aviso_estado = 'enviado', aviso_resend_id = ?, aviso_erro = null, aviso_reservado_ate = null, ultimo_aviso_em = ?",
+      resultado.id, agora,
+    );
+    console.info('whatsapp_aviso_email_enviado', { contato, tentativa });
+    return;
+  }
+  if (resultado.definitivo || tentativa >= tentativasDoAviso) {
+    await gravar("aviso_estado = 'falhou', aviso_erro = ?, aviso_reservado_ate = null", resultado.erro);
+    console.error('whatsapp_aviso_email_falhou', { contato, erro: resultado.erro, tentativas: tentativa });
+    return;
+  }
+  await gravar(
+    "aviso_estado = 'pendente', aviso_erro = ?, aviso_reservado_ate = null, aviso_proxima_em = ?",
+    resultado.erro, agora + esperaDoAvisoMs,
+  );
+  console.warn('whatsapp_aviso_email_nova_tentativa', { contato, erro: resultado.erro, tentativa });
+}
+
+// Cron: avisos pendentes cuja hora chegou e envios interrompidos com a reserva vencida.
+async function processarAvisos(env: Env, agora: number) {
+  const { results } = await env.DB.prepare(
+    "select numero from atendimentos where (aviso_estado = 'pendente' and aviso_proxima_em <= ?) " +
+    "or (aviso_estado = 'enviando' and aviso_reservado_ate <= ?) order by coalesce(aviso_proxima_em, aviso_reservado_ate) limit ?",
+  ).bind(agora, agora, avisosPorCron).all<{ numero: string }>();
+  for (const { numero } of results) {
+    try {
+      await processarAviso(env, numero, agora);
+    } catch (erro) {
+      console.error('whatsapp_aviso_email_erro', { erro: erro instanceof Error ? erro.name : 'erro' });
+    }
+  }
 }
 
 // Conversa aguardando atendente (com o atendimento humano ligado): o cliente que escreve recebe
@@ -952,8 +1177,10 @@ function nomeDoCliente(perfil: string | null) {
   return letras >= 2 ? [...limpo].slice(0, 120).join('').trim() : 'Cliente WhatsApp';
 }
 
-// Descrição da solicitação no painel e no e-mail da equipe, no formato da triagem do site.
-function descricaoDoPedido(pedido: LinhaPedido) {
+// Descrição da solicitação no painel e no e-mail da equipe, no formato da triagem do site. Com o
+// atendimento humano ligado, o pedido de atendente deixa a conversa aguardando: a descrição diz isso,
+// e o e-mail "Nova solicitação" faz as vezes do aviso de conversa aguardando.
+function descricaoDoPedido(pedido: LinhaPedido, atendimentoHumano = false) {
   const triagem = lerConversa({ triagem: pedido.triagem, mensagens: '[]' } as LinhaConversa).triagem;
   const servico = triagem.servico === 'nao_sei' ? 'Não informado' : nomesDosServicos[triagem.servico];
   return [
@@ -965,7 +1192,9 @@ function descricaoDoPedido(pedido: LinhaPedido) {
     `Problema: ${triagem.problema || 'Não informado'}`,
     `Prazo desejado pelo cliente: ${triagem.prazoDesejado || 'Não informado'}`,
     pedido.pediu_atendente
-      ? 'O cliente pediu para falar com a equipe pelo WhatsApp.'
+      ? (atendimentoHumano
+        ? 'Cliente aguardando atendente nesta conversa do WhatsApp (bot pausado).'
+        : 'O cliente pediu para falar com a equipe pelo WhatsApp.')
       : 'Triagem concluída pelo chatbot. Confirme os dados com o cliente pelo WhatsApp.',
     'Preço, compatibilidade e prazo de entrega dependem de avaliação da equipe WG.',
   ].join('\n').slice(0, 3000);
@@ -1015,7 +1244,7 @@ async function sincronizarPedido(env: Env, pedidoId: number, agora: number) {
       p_nome: nomeDoCliente(pedido.nome_perfil),
       p_empresa: pedido.empresa || null,
       p_whatsapp: pedido.numero,
-      p_descricao: descricaoDoPedido(pedido),
+      p_descricao: descricaoDoPedido(pedido, atendimentoHumanoLigado(env)),
     });
     if (!criado.ok || typeof criado.valor !== 'string') {
       await falhaDeEnvio(db, pedido, agora, criado.ok ? { ok: false, tipo: 'temporario', erro: 'resposta_sem_id' } : criado);
@@ -1350,7 +1579,10 @@ async function atenderAposEncerramento(recebida: Recebida, linha: LinhaConversa,
     if (!(await mudarEtapa(db, recebida.de, linha.versao, null))) return 'conflito';
     console.info('whatsapp_atendente_pedido_no_codigo', { contato, aposEncerramento: true });
     await enviar(env, recebida.de, textos.encaminhadoAoAtendente);
-    await aguardarAtendente(db, recebida.de, agora);
+    // Sem solicitação nova: o aviso por e-mail é o que avisa a equipe.
+    if (await aguardarAtendente(db, recebida.de, agora, { pedidoId, solicitacaoNova: false })) {
+      await processarAviso(env, recebida.de, agora);
+    }
     return 'ok';
   }
 
@@ -1679,11 +1911,12 @@ async function responder(recebida: Recebida, env: Env, inicio = Date.now()): Pro
   }
   await (conteudo ? enviarConteudo(env, recebida.de, conteudo) : enviar(env, recebida.de, enviada));
   // A pausa começa depois da mensagem de encerramento, para ela ainda sair pelo bot.
-  if (encerradaEm !== null && resultado.handoffRequested && atendimentoHumanoLigado(env)) {
-    await aguardarAtendente(env.DB, recebida.de, agora);
-  }
+  const aguardando = encerradaEm !== null && resultado.handoffRequested && atendimentoHumanoLigado(env) &&
+    await aguardarAtendente(env.DB, recebida.de, agora, { pedidoId, solicitacaoNova: true });
   // Depois da mensagem ao cliente: a primeira tentativa de levar o pedido ao painel.
   if (pedidoId !== null) await sincronizarPedido(env, pedidoId, agora);
+  // Com a solicitação criada, o e-mail dela avisa a equipe e o aviso fica coberto.
+  if (aguardando) await processarAviso(env, recebida.de, agora);
   return 'ok';
 }
 
@@ -2019,6 +2252,8 @@ async function fetchHandler(request: Request, env: Env, ctx: ExecutionContext) {
 // Dois crons: a cada 5 minutos, a fila de envio ao Supabase; uma vez por dia, a limpeza.
 async function scheduled(controller: ScheduledController, env: Env) {
   if (controller.cron !== cronDeLimpeza) {
+    // Avisos por e-mail primeiro: a equipe precisa saber logo de quem aguarda atendente.
+    await processarAvisos(env, Date.now());
     await processarFila(env, Date.now());
     return;
   }

@@ -64,6 +64,13 @@ const supabase = {
   SUPABASE_WHATSAPP_SECRET: `${'f'.repeat(64)}\n`,
 };
 const idDaSolicitacao = '00000000-0000-4000-8000-000000000001';
+// Aviso por e-mail da conversa aguardando atendente (Resend simulado).
+const avisoPorEmail = {
+  RESEND_API_KEY: 're_chave_ficticia',
+  WG_NOTIFICACAO_REMETENTE: 'WG Hidráulica <onboarding@resend.dev>',
+  WG_NOTIFICACAO_DESTINATARIO: 'equipe.wg.teste@gmail.com',
+  PAINEL_ORIGEM: 'https://painel.exemplo.test',
+};
 const supabaseRespondeOk = (funcao) => Response.json(
   funcao === 'criar_solicitacao_whatsapp' ? idDaSolicitacao
     : funcao === 'registrar_observacao_whatsapp' ? '00000000-0000-4000-8000-000000000002' : 'cancelada',
@@ -75,8 +82,9 @@ function simularRede(t, {
   // Cada envio recebe um id próprio da Meta, como na Graph API real.
   graph = () => Response.json({ messages: [{ id: `wamid.enviada.${randomUUID()}` }] }),
   supabase: responderSupabase = supabaseRespondeOk,
+  resend = () => Response.json({ id: `email.${randomUUID()}` }),
 } = {}) {
-  const chamadas = { gemini: [], modelos: [], enviadas: [], supabase: [], ordem: [] };
+  const chamadas = { gemini: [], modelos: [], enviadas: [], supabase: [], emails: [], ordem: [] };
   const logs = { info: [], warn: [], error: [] };
   for (const nivel of Object.keys(logs)) t.mock.method(console, nivel, (...args) => logs[nivel].push(args));
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -102,6 +110,14 @@ function simularRede(t, {
       chamadas.supabase.push({ funcao, body });
       chamadas.ordem.push(`supabase:${funcao}`);
       return responderSupabase(funcao, body, chamadas.supabase.length);
+    }
+    if (origin === 'https://api.resend.com') {
+      assert.equal(pathname, '/emails');
+      assert.equal(options.headers.Authorization, `Bearer ${avisoPorEmail.RESEND_API_KEY}`);
+      assert.ok(options.headers['Idempotency-Key'], 'todo envio leva a chave de idempotência');
+      chamadas.emails.push({ chave: options.headers['Idempotency-Key'], ...body });
+      chamadas.ordem.push('resend');
+      return resend(body, chamadas.emails.length);
     }
     assert.equal(origin, 'https://graph.facebook.com');
     assert.equal(pathname, `/v25.0/${segredos.WHATSAPP_PHONE_NUMBER_ID}/messages`);
@@ -621,13 +637,13 @@ async function cancelarConfirmando(env, chamadas, id, frase) {
 const perguntaEmpresa = 'Antes de encaminhar: se quiser, me diga o nome da empresa. Se preferir não informar, é só responder "não".';
 const redesDosCenarios = new WeakMap();
 
-function cenarioEncerrado(t, extra = {}) {
+function cenarioEncerrado(t, extra = {}, rede = {}) {
   const env = ambiente(extra);
   let agora = Date.UTC(2026, 10, 29, 11, 0);
   t.mock.method(Date, 'now', () => agora);
-  const rede = simularRede(t, { gemini: () => respostaGemini('', { readyForReview: true, triage: triagemFechada }) });
-  redesDosCenarios.set(env, rede);
-  return { env, ...rede, avancar: (ms) => { agora += ms; return agora; }, agora: () => agora };
+  const simulada = simularRede(t, { gemini: () => respostaGemini('', { readyForReview: true, triage: triagemFechada }), ...rede });
+  redesDosCenarios.set(env, simulada);
+  return { env, ...simulada, avancar: (ms) => { agora += ms; return agora; }, agora: () => agora };
 }
 
 // Encerra a triagem do cenário: a triagem pronta pergunta a empresa, e "não" encerra. Para os testes
@@ -1591,7 +1607,8 @@ test('limpeza diária apaga registros com mais de sete dias', async (t) => {
 test('chaves ficam fora do código e da configuração versionada', () => {
   const config = JSON.parse(wrangler.replace(/^\s*\/\/.*$/gm, ''));
   assert.equal(config.name, 'wg-whatsapp-bot');
-  assert.deepEqual(Object.keys(config.vars).sort(), ['ATENDIMENTO_HUMANO', 'GEMINI_CHATBOT_MODEL', 'GEMINI_RESERVA_MODEL', 'SUPABASE_URL', 'WHATSAPP_GRAPH_VERSION']);
+  assert.deepEqual(Object.keys(config.vars).sort(), ['ATENDIMENTO_HUMANO', 'GEMINI_CHATBOT_MODEL', 'GEMINI_RESERVA_MODEL', 'PAINEL_ORIGEM', 'SUPABASE_URL', 'WHATSAPP_GRAPH_VERSION']);
+  assert.equal(config.vars.PAINEL_ORIGEM, '', 'o endereço do painel é cadastrado depois da publicação do site');
   assert.equal(config.vars.GEMINI_RESERVA_MODEL, 'gemini-3.1-flash-lite');
   assert.notEqual(config.vars.GEMINI_RESERVA_MODEL, config.vars.GEMINI_CHATBOT_MODEL);
   // O atendimento humano começa desligado; é ligado depois do painel publicado.
@@ -1599,10 +1616,10 @@ test('chaves ficam fora do código e da configuração versionada', () => {
   assert.equal(config.vars.SUPABASE_URL, 'https://zutnvrnsahmwuvlhhcuy.supabase.co');
   assert.deepEqual(config.triggers.crons, ['*/5 * * * *', '17 6 * * *']);
   assert.equal(config.d1_databases[0].binding, 'DB');
-  for (const nome of ['WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'GEMINI_API_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_WHATSAPP_SECRET', 'PAINEL_WHATSAPP_SECRET']) {
+  for (const nome of ['WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'GEMINI_API_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_WHATSAPP_SECRET', 'PAINEL_WHATSAPP_SECRET', 'RESEND_API_KEY', 'WG_NOTIFICACAO_REMETENTE', 'WG_NOTIFICACAO_DESTINATARIO']) {
     assert.ok(!(nome in config.vars), `${nome} deve ser secret`);
   }
-  assert.doesNotMatch(source + wrangler, /EAA[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}/);
+  assert.doesNotMatch(source + wrangler, /EAA[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|re_[A-Za-z0-9]{16,}/);
   assert.deepEqual(Object.keys(worker).sort(), ['fetch', 'scheduled']);
 });
 
@@ -2436,4 +2453,214 @@ test('modelo reserva inexistente (404): o cliente recebe a mensagem de falha e o
   assert.deepEqual(chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
   assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
   assert.deepEqual(logs.error.find(([evento]) => evento === 'whatsapp_gemini_reserva_inexistente')[1], { modelo: 'gemini-3.1-flash-lite' });
+});
+
+// Aviso por e-mail à equipe quando a conversa entra em 'aguardando' (Resend, direto do Worker).
+const cronDaFila = (env) => worker.scheduled({ cron: '*/5 * * * *' }, env);
+const ligadoComAviso = { ...supabase, ATENDIMENTO_HUMANO: 'ligado', ...avisoPorEmail };
+const linkDaConversa = `https://painel.exemplo.test/sistema/solicitacoes/${idDaSolicitacao}?aba=conversa`;
+// Devolução ao bot pelo painel, direto no banco (a API do painel tem testes próprios).
+const devolverAoBot = (env) => env.DB.prepare("update atendimentos set modo = 'bot', atendente_email = null where numero = ?").bind(numero).run();
+
+test('pedido de atendente depois do encerramento: um e-mail para a equipe, com resumo, final do número e link da aba Conversa', async (t) => {
+  const { env, chamadas, logs } = cenarioEncerrado(t, ligadoComAviso);
+  await encerrar(env);
+  assert.equal(env.DB.linhas('pedidos')[0].solicitacao_id, idDaSolicitacao);
+  await enviarMensagem(env, 'wamid.2', 'Quero falar com um atendente');
+  assert.equal(chamadas.emails.length, 1);
+  const [email] = chamadas.emails;
+  const atendimento = atendimentoDe(env);
+  assert.equal(email.chave, atendimento.aviso_chave, 'a chave do Resend é a do aviso');
+  assert.equal(email.from, 'WG Hidráulica <onboarding@resend.dev>');
+  assert.deepEqual(email.to, ['equipe.wg.teste@gmail.com']);
+  assert.equal(email.subject, 'Cliente aguardando atendente no WhatsApp — Cliente WhatsApp');
+  assert.equal(email.text, [
+    'Um cliente pediu para falar com um atendente pelo WhatsApp. O bot está pausado até alguém assumir a conversa no painel.',
+    '',
+    'Cliente: Cliente WhatsApp',
+    'Empresa: Não informada',
+    'WhatsApp: final 0000',
+    'Aguardando desde: 29/11 08:00 (horário de Brasília)',
+    '',
+    'Resumo do pedido:',
+    '• Serviço: Reforma', '• Aplicação: Prensa', '• Quantidade: 2', '• Medidas: Haste 50 mm', '• Problema: Vazamento',
+    '• Prazo desejado: 15 dias',
+    '',
+    `Abrir a conversa: ${linkDaConversa}`,
+    '',
+    'Enquanto ninguém assumir, o cliente recebe no máximo um aviso automático a cada 2 horas.',
+  ].join('\n'));
+  assert.doesNotMatch(email.text + email.subject, new RegExp(numero), 'o número completo não vai no e-mail');
+  assert.equal(atendimento.aviso_estado, 'enviado');
+  assert.equal(atendimento.ultimo_aviso_em, atendimento.modo_desde);
+  assert.deepEqual(chamadas.ordem.slice(-2), ['whatsapp', 'resend'], 'o cliente recebe a resposta antes do e-mail');
+  assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_aviso_email_enviado')[1], { contato: '***0000', tentativa: 1 });
+
+  // Enquanto aguarda, novas mensagens recebem só a cortesia; o cron não reenvia o e-mail.
+  await enviarMensagem(env, 'wamid.3', 'alô?');
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 1);
+});
+
+test('pedido de atendente que encerra a triagem: o e-mail da solicitação nova avisa e diz que o cliente aguarda; sem e-mail extra', async (t) => {
+  const env = ambiente(ligadoComAviso);
+  const { chamadas, logs } = simularRede(t);
+  await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
+  assert.equal(chamadas.emails.length, 0);
+  assert.match(chamadas.supabase[0].body.p_descricao, /\nCliente aguardando atendente nesta conversa do WhatsApp \(bot pausado\)\.\n/);
+  assert.equal(atendimentoDe(env).aviso_estado, 'coberto');
+  assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_aviso_email_coberto'));
+  t.mock.restoreAll();
+
+  // Desligado, a descrição continua a mesma de antes e não há aviso.
+  const desligado = ambiente({ ...supabase, ...avisoPorEmail });
+  const rede = simularRede(t);
+  await enviarMensagem(desligado, 'wamid.1', 'Quero falar com um atendente');
+  assert.match(rede.chamadas.supabase[0].body.p_descricao, /\nO cliente pediu para falar com a equipe pelo WhatsApp\.\n/);
+  assert.equal(atendimentoDe(desligado).aviso_estado, null);
+  assert.equal(rede.chamadas.emails.length, 0);
+});
+
+test('solicitação nova que não chega ao painel em 10 minutos: o aviso sai pelo cron, sem link', async (t) => {
+  const env = ambiente(ligadoComAviso);
+  let agora = Date.UTC(2026, 11, 4, 18, 7);
+  t.mock.method(Date, 'now', () => agora);
+  const { chamadas, logs } = simularRede(t, { supabase: () => erroDoSupabase('XX000', 503) });
+  await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
+  assert.equal(chamadas.emails.length, 0);
+  assert.equal(atendimentoDe(env).aviso_estado, 'pendente');
+  assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_aviso_email_adiado')[1], { contato: '***0000', motivo: 'solicitacao' });
+  agora += 5 * 60_000;
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 0, 'ainda dentro dos 10 minutos');
+  agora += 5 * 60_000;
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 1);
+  assert.match(chamadas.emails[0].text, /\nAguardando desde: 04\/12 15:07 \(horário de Brasília\)\n/);
+  assert.match(chamadas.emails[0].text, /\nAbra o painel comercial e procure pelo final do número para assumir a conversa\.\n/);
+  assert.doesNotMatch(chamadas.emails[0].text, /Abrir a conversa/);
+  assert.equal(atendimentoDe(env).aviso_estado, 'enviado');
+});
+
+test('conversa assumida ou devolvida antes do envio: o aviso é cancelado e nenhum e-mail sai', async (t) => {
+  // Sem Supabase, o pedido não tem solicitação: o aviso espera o link por até 10 minutos.
+  const { env, chamadas, logs, avancar } = cenarioEncerrado(t, { ATENDIMENTO_HUMANO: 'ligado', ...avisoPorEmail });
+  await encerrar(env);
+  await enviarMensagem(env, 'wamid.2', 'Quero falar com um atendente');
+  assert.equal(atendimentoDe(env).aviso_estado, 'pendente');
+  await env.DB.prepare("update atendimentos set modo = 'humano', atendente_email = 'atendente@wg.test' where numero = ?").bind(numero).run();
+  avancar(10 * 60_000);
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 0);
+  assert.equal(atendimentoDe(env).aviso_estado, 'cancelado');
+  assert.deepEqual(logs.info.find(([evento]) => evento === 'whatsapp_aviso_email_cancelado')[1], { contato: '***0000', modo: 'humano' });
+  // O cron seguinte não volta ao aviso cancelado.
+  avancar(5 * 60_000);
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 0);
+});
+
+test('e-mail sem PAINEL_ORIGEM sai sem o link; sem os secrets do Resend, o aviso fica desativado', async (t) => {
+  const semOrigem = cenarioEncerrado(t, { ...ligadoComAviso, PAINEL_ORIGEM: '' });
+  await encerrar(semOrigem.env);
+  await enviarMensagem(semOrigem.env, 'wamid.2', 'Quero falar com um atendente');
+  assert.equal(semOrigem.chamadas.emails.length, 1);
+  assert.match(semOrigem.chamadas.emails[0].text, /procure pelo final do número/);
+  t.mock.restoreAll();
+
+  for (const extra of [{ RESEND_API_KEY: '' }, { RESEND_API_KEY: 'chave-sem-prefixo' }, { WG_NOTIFICACAO_DESTINATARIO: 'a@b.com, c@d.com' }, { WG_NOTIFICACAO_REMETENTE: '' }]) {
+    const { env, chamadas, logs } = cenarioEncerrado(t, { ...ligadoComAviso, ...extra });
+    await encerrar(env);
+    await enviarMensagem(env, 'wamid.2', 'Quero falar com um atendente');
+    assert.equal(chamadas.emails.length, 0, JSON.stringify(extra));
+    assert.equal(atendimentoDe(env).aviso_estado, 'desativado');
+    assert.equal(atendimentoDe(env).modo, 'aguardando', 'a conversa aguarda mesmo sem o e-mail');
+    assert.ok(logs.warn.some(([evento]) => evento === 'whatsapp_aviso_email_desativado'));
+    t.mock.restoreAll();
+  }
+});
+
+test('falha do Resend: novas tentativas pelo cron com a mesma chave e o mesmo conteúdo, no máximo 3; recusa definitiva não repete', async (t) => {
+  const respostas = [Response.json({}, { status: 500 }), Response.json({}, { status: 429 }), Response.json({ id: 'email.ok' })];
+  const { env, chamadas, logs, avancar } = cenarioEncerrado(t, ligadoComAviso, { resend: () => respostas.shift() });
+  await encerrar(env);
+  await enviarMensagem(env, 'wamid.2', 'Quero falar com um atendente');
+  assert.equal(chamadas.emails.length, 1);
+  assert.equal(atendimentoDe(env).aviso_estado, 'pendente');
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_aviso_email_nova_tentativa')[1], { contato: '***0000', erro: 'HTTP 500', tentativa: 1 });
+  for (let i = 0; i < 2; i++) {
+    avancar(5 * 60_000);
+    await cronDaFila(env);
+  }
+  assert.equal(chamadas.emails.length, 3);
+  const [primeiro, ...outros] = chamadas.emails;
+  for (const outro of outros) assert.deepEqual(outro, primeiro, 'mesma chave e mesmo conteúdo em todas as tentativas');
+  const atendimento = atendimentoDe(env);
+  assert.equal(atendimento.aviso_estado, 'enviado');
+  assert.equal(atendimento.aviso_resend_id, 'email.ok');
+  assert.equal(atendimento.aviso_tentativas, 3);
+  t.mock.restoreAll();
+
+  // Três falhas momentâneas: o aviso termina como falhou e o cron não tenta de novo.
+  const tresFalhas = cenarioEncerrado(t, ligadoComAviso, { resend: () => Response.json({}, { status: 503 }) });
+  await encerrar(tresFalhas.env);
+  await enviarMensagem(tresFalhas.env, 'wamid.2', 'Quero falar com um atendente');
+  for (let i = 0; i < 4; i++) {
+    tresFalhas.avancar(5 * 60_000);
+    await cronDaFila(tresFalhas.env);
+  }
+  assert.equal(tresFalhas.chamadas.emails.length, 3);
+  assert.equal(atendimentoDe(tresFalhas.env).aviso_estado, 'falhou');
+  assert.deepEqual(tresFalhas.logs.error.find(([evento]) => evento === 'whatsapp_aviso_email_falhou')[1], { contato: '***0000', erro: 'HTTP 503', tentativas: 3 });
+  t.mock.restoreAll();
+
+  // Recusa definitiva (422): falhou na hora, sem nova tentativa.
+  const recusa = cenarioEncerrado(t, ligadoComAviso, { resend: () => Response.json({}, { status: 422 }) });
+  await encerrar(recusa.env);
+  await enviarMensagem(recusa.env, 'wamid.2', 'Quero falar com um atendente');
+  recusa.avancar(5 * 60_000);
+  await cronDaFila(recusa.env);
+  assert.equal(recusa.chamadas.emails.length, 1);
+  assert.equal(atendimentoDe(recusa.env).aviso_estado, 'falhou');
+  assert.equal(atendimentoDe(recusa.env).aviso_erro, 'HTTP 422');
+});
+
+test('envio interrompido: o cron reenvia com a mesma chave depois da reserva vencida; dois crons ao mesmo tempo mandam um e-mail só', async (t) => {
+  const { env, chamadas, avancar } = cenarioEncerrado(t, ligadoComAviso);
+  await encerrar(env);
+  await enviarMensagem(env, 'wamid.2', 'Quero falar com um atendente');
+  const [email] = chamadas.emails;
+  // Simula uma execução que caiu no meio do envio: o aviso ficou reservado.
+  await env.DB.prepare("update atendimentos set aviso_estado = 'enviando', aviso_tentativas = 1, aviso_reservado_ate = ? where numero = ?")
+    .bind(Date.now() + 2 * 60_000, numero).run();
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 1, 'reserva ainda válida');
+  avancar(2 * 60_000);
+  await Promise.all([cronDaFila(env), cronDaFila(env)]);
+  assert.equal(chamadas.emails.length, 2);
+  assert.deepEqual(chamadas.emails[1], email, 'mesma chave e mesmo conteúdo: o Resend não duplica');
+  assert.equal(atendimentoDe(env).aviso_estado, 'enviado');
+});
+
+test('nova entrada em "aguardando" menos de 30 minutos depois do último e-mail: o aviso espera o intervalo e sai se ninguém assumiu', async (t) => {
+  const { env, chamadas, logs, avancar } = cenarioEncerrado(t, ligadoComAviso);
+  await encerrar(env);
+  await enviarMensagem(env, 'wamid.2', 'Quero falar com um atendente');
+  assert.equal(chamadas.emails.length, 1);
+  const primeiraChave = chamadas.emails[0].chave;
+  // Devolvida ao bot, a conversa volta a pedir atendente 10 minutos depois.
+  await devolverAoBot(env);
+  avancar(10 * 60_000);
+  await enviarMensagem(env, 'wamid.3', 'atendente');
+  assert.equal(atendimentoDe(env).modo, 'aguardando');
+  assert.equal(chamadas.emails.length, 1);
+  assert.deepEqual(logs.info.findLast(([evento]) => evento === 'whatsapp_aviso_email_adiado')[1], { contato: '***0000', motivo: 'intervalo' });
+  avancar(15 * 60_000);
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 1, '25 minutos depois do primeiro e-mail');
+  avancar(5 * 60_000);
+  await cronDaFila(env);
+  assert.equal(chamadas.emails.length, 2);
+  assert.notEqual(chamadas.emails[1].chave, primeiraChave, 'cada entrada em "aguardando" tem a sua chave');
+  assert.match(chamadas.emails[1].text, /\nAguardando desde: 29\/11 08:10 \(horário de Brasília\)\n/);
 });

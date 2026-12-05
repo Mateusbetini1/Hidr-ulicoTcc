@@ -132,6 +132,26 @@ Comportamento:
   "Um atendente já foi avisado e vai responder por aqui.", no máximo uma vez a cada 2 horas por
   número (`atendimentos.cortesia_enviada_em`); a mensagem entra no histórico. No modo `humano`,
   não há nenhuma resposta automática.
+- **Aviso por e-mail** (migração `0008_aviso_email_aguardando.sql`): cada entrada em `aguardando`
+  gera no máximo um e-mail para a equipe, enviado pelo próprio Worker via Resend, com assunto
+  "Cliente aguardando atendente no WhatsApp — {empresa ou nome}", nome, empresa, só o final do
+  número, o horário (Brasília), o resumo do pedido e o link
+  `{PAINEL_ORIGEM}/sistema/solicitacoes/{id}?aba=conversa`.
+  - Pedido de atendente **depois do encerramento**: não há solicitação nova, então o aviso sai na
+    hora (log `whatsapp_aviso_email_enviado`). Se o pedido ainda não chegou ao painel, espera o
+    link por até 10 minutos e depois sai sem ele.
+  - Pedido de atendente que **encerra a triagem**: a solicitação nova já gera o e-mail "Nova
+    solicitação", cuja descrição passa a dizer "Cliente aguardando atendente nesta conversa do
+    WhatsApp (bot pausado)."; o aviso fica `coberto`. Se a solicitação não for criada em 10
+    minutos, o aviso sai pelo cron, sem link.
+  - Nada sai se a conversa já foi assumida ou devolvida ao bot (`cancelado`), conferido antes de
+    cada tentativa. No máximo um e-mail a cada 30 minutos por número: uma nova entrada antes disso
+    espera o intervalo e só sai se ninguém tiver assumido.
+  - Falha momentânea (timeout, 409, 429, 5xx): até 3 tentativas, a cada 5 minutos, pelo cron, com a
+    mesma chave de idempotência e o mesmo conteúdo, para o Resend não duplicar. Recusa definitiva
+    (outros 4xx) ou tentativas esgotadas: `falhou` (log `whatsapp_aviso_email_falhou`).
+  - Sem os três secrets do Resend (ou com valores inválidos), o aviso fica `desativado` (log
+    `whatsapp_aviso_email_desativado`) e o atendimento segue igual.
 - Os avisos de entrega da Meta (enviada, entregue, lida, falhou) atualizam as mensagens do bot e do
   atendente sem voltar o estado; até 10 por aviso.
 - **Devolver ao bot** não manda mensagem automática. Se a triagem ainda estava em andamento, o que
@@ -161,6 +181,12 @@ Consulta do modo e das últimas mensagens de um número:
 ```powershell
 node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select modo, atendente_email, datetime(modo_desde / 1000, 'unixepoch', '-3 hours') as desde from atendimentos where numero = '$numero'"
 node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select id, autor, tipo, entrega, substr(texto, 1, 60) as texto, datetime(criada_em / 1000, 'unixepoch', '-3 hours') as em from mensagens_whatsapp where numero = '$numero' order by id desc limit 20"
+```
+
+Situação do aviso por e-mail de um número:
+
+```powershell
+node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "select modo, aviso_estado, aviso_tentativas, aviso_erro, datetime(aviso_desde / 1000, 'unixepoch', '-3 hours') as desde, datetime(ultimo_aviso_em / 1000, 'unixepoch', '-3 hours') as ultimo from atendimentos where numero = '$numero'"
 ```
 
 Para tirar um número do atendimento humano sem o painel:
@@ -250,7 +276,9 @@ node $wrangler d1 execute wg-whatsapp-bot --remote --config $config --command "d
 Variáveis em `wrangler.jsonc`, sem segredos: `GEMINI_CHATBOT_MODEL`, `GEMINI_RESERVA_MODEL` (modelo da
 nova tentativa depois de timeout, 429 ou 5xx; vazio, a nova tentativa usa o principal), `WHATSAPP_GRAPH_VERSION`,
 `SUPABASE_URL` (o Worker só aceita o projeto de homologação `zutnvrnsahmwuvlhhcuy`) e
-`ATENDIMENTO_HUMANO` (`desligado` ou `ligado`; veja "Atendimento humano").
+`ATENDIMENTO_HUMANO` (`desligado` ou `ligado`; veja "Atendimento humano") e `PAINEL_ORIGEM` (endereço do
+site, para o link do aviso por e-mail; `https://...` ou `http://localhost:porta` no teste local; vazio, o
+e-mail sai sem o link).
 
 Secrets, cadastrados com `wrangler secret put`:
 
@@ -265,9 +293,13 @@ Secrets, cadastrados com `wrangler secret put`:
 | `SUPABASE_PUBLISHABLE_KEY` | Chave publishable (`sb_publishable_...`) do projeto de homologação, a mesma do site |
 | `SUPABASE_WHATSAPP_SECRET` | Segredo do WhatsApp, gerado pelo passo 3 de `docs/whatsapp-supabase.md`; só o hash fica no banco |
 | `PAINEL_WHATSAPP_SECRET` | Texto aleatório (64 caracteres hex), cadastrado com o mesmo valor neste Worker e no Worker do site; assina as chamadas de `/painel/` |
+| `RESEND_API_KEY` | Chave do Resend (`re_...`) com permissão de envio, só para o bot |
+| `WG_NOTIFICACAO_REMETENTE` | Remetente do aviso, por exemplo `WG Hidráulica <onboarding@resend.dev>` (com esse remetente de teste, o destinatário precisa ser o e-mail da conta Resend) |
+| `WG_NOTIFICACAO_DESTINATARIO` | Um único e-mail da equipe |
 
 Sem os dois secrets do Supabase, o atendimento funciona normalmente e os pedidos esperam na fila.
 Sem `PAINEL_WHATSAPP_SECRET`, o atendimento pelo WhatsApp funciona e a API do painel responde `401`.
+Sem os três secrets do Resend, a conversa continua indo para `aguardando`, só sem o aviso por e-mail.
 
 Sem `WHATSAPP_VERIFY_TOKEN`, a verificação responde `403`. Sem os demais secrets obrigatórios,
 o `POST` responde `503` e nada é processado.
