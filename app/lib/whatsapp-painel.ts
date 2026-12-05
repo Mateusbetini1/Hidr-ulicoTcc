@@ -12,6 +12,7 @@ export function ehUuid(valor: unknown): valor is string {
 const mensagensPadrao: Record<string, string> = {
   sem_conversa: 'Esta solicitação não tem conversa no WhatsApp.',
   conversa_nao_assumida: 'Assuma a conversa antes de enviar mensagens.',
+  atendimento_humano_desligado: 'O atendimento humano está desligado no momento.',
   janela_fechada: 'Passaram 24 horas desde a última mensagem do cliente. Aguarde ele escrever de novo.',
   texto_invalido: 'Escreva uma mensagem de 1 a 4.096 caracteres.',
   conflito: 'A conversa mudou agora. Tente de novo.',

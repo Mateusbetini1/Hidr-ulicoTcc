@@ -1909,12 +1909,32 @@ async function responder(recebida: Recebida, env: Env, inicio = Date.now()): Pro
   return 'ok';
 }
 
+// Volta a conversa para o bot quando o atendimento humano está desligado. Um aviso por e-mail
+// pendente é cancelado pelo próprio processarAviso, que confere o modo antes de cada tentativa.
+async function voltarAoBot(db: D1Database, numero: string, modoAnterior: Modo, agora: number) {
+  const r = await db.prepare(
+    "update atendimentos set modo = 'bot', atendente_email = null, modo_desde = ?, pausa_apos_mensagem = null, atualizado_em = ? " +
+    "where numero = ? and modo <> 'bot'",
+  ).bind(agora, agora, numero).run();
+  if (r.meta.changes !== 1) return;
+  await registrarNoHistorico(db, { numero, autor: 'sistema', texto: 'Atendimento humano desligado: a conversa voltou para o bot.' });
+  console.info('whatsapp_conversa_volta_ao_bot', {
+    contato: mascarar(numero), modoAnterior, motivo: 'atendimento_humano_desligado',
+  });
+}
+
 async function atender(recebida: Recebida, env: Env, inicio: number) {
   if (!(await registrarMensagem(env.DB, recebida.mensagemId))) return;
   // Conversa aguardando atendente ou com um atendente: a mensagem só entra no histórico. Nem
   // "cancelar" nem "reiniciar" são atendidos pelo bot até a conversa voltar para ele.
   const agora = Date.now();
-  const modo = await registrarRecebida(env.DB, recebida, agora);
+  let modo = await registrarRecebida(env.DB, recebida, agora);
+  // Com o atendimento humano desligado, uma conversa que ficou em 'aguardando' ou 'humano' (de antes
+  // de desligar a chave) volta para o bot, e a mensagem é atendida normalmente.
+  if (modo !== 'bot' && !atendimentoHumanoLigado(env)) {
+    await voltarAoBot(env.DB, recebida.de, modo, agora);
+    modo = 'bot';
+  }
   if (modo !== 'bot') {
     console.info('whatsapp_mensagem_para_atendente', { contato: mascarar(recebida.de), modo });
     if (modo === 'aguardando' && atendimentoHumanoLigado(env)) await responderComCortesia(env, recebida.de, agora);
@@ -2029,8 +2049,9 @@ function inteiroDaConsulta(valor: string | null) {
 
 // GET .../conversa: sem parâmetros, as mensagens mais recentes (o painel consulta a cada poucos
 // segundos e recebe também os status de entrega atualizados); ?antes=<id> traz as anteriores e
-// ?depois=<id> só as novas.
-async function conversaDoPainel(db: D1Database, numero: string, url: URL) {
+// ?depois=<id> só as novas. atendimento_humano diz ao painel se a chave está ligada (sem ela, o
+// botão "Assumir" dá lugar a um aviso).
+async function conversaDoPainel(db: D1Database, numero: string, url: URL, atendimentoHumano: boolean) {
   const antes = inteiroDaConsulta(url.searchParams.get('antes'));
   const depois = inteiroDaConsulta(url.searchParams.get('depois'));
   const { results } = depois !== null
@@ -2046,11 +2067,16 @@ async function conversaDoPainel(db: D1Database, numero: string, url: URL) {
     atendente_email: atendimento?.atendente_email ?? null,
     modo_desde: atendimento?.modo_desde ?? null,
     janela_aberta_ate: janelaAbertaAte(atendimento),
+    atendimento_humano: atendimentoHumano,
     mensagens,
     // Sem parâmetros ou com ?antes, indica mensagens mais antigas; com ?depois, mais novas.
     mais: results.length > mensagensPorPagina,
   });
 }
+
+const atendimentoHumanoDesligado = () => respostaJson({
+  erro: 'atendimento_humano_desligado', mensagem: 'O atendimento humano está desligado no momento.',
+}, 409);
 
 async function assumirConversa(db: D1Database, numero: string, email: string) {
   const agora = Date.now();
@@ -2213,7 +2239,7 @@ async function painel(request: Request, url: URL, env: Env) {
 
   const numero = await numeroDaSolicitacao(env.DB, id.toLowerCase());
   if (!numero) return respostaJson({ erro: 'sem_conversa', mensagem: 'Esta solicitação não veio do WhatsApp.' }, 404);
-  if (acao === 'conversa') return conversaDoPainel(env.DB, numero, url);
+  if (acao === 'conversa') return conversaDoPainel(env.DB, numero, url, atendimentoHumanoLigado(env));
 
   let dados: unknown;
   try {
@@ -2224,7 +2250,15 @@ async function painel(request: Request, url: URL, env: Env) {
   if (!isObject(dados)) return respostaJson({ erro: 'corpo_invalido' }, 400);
   const email = emailDoAtendente(dados.atendente_email);
   if (!email) return respostaJson({ erro: 'atendente_invalido' }, 400);
-  if (acao === 'assumir') return assumirConversa(env.DB, numero, email);
+  if (acao === 'assumir') {
+    // Com a chave desligada, ninguém assume: a conversa assumida voltaria ao bot na próxima mensagem
+    // do cliente (veja atender). "Devolver ao bot" continua funcionando.
+    if (!atendimentoHumanoLigado(env)) {
+      console.info('whatsapp_assumir_recusado', { contato: mascarar(numero), motivo: 'atendimento_humano_desligado' });
+      return atendimentoHumanoDesligado();
+    }
+    return assumirConversa(env.DB, numero, email);
+  }
   if (acao === 'devolver') return devolverConversa(env.DB, numero, email);
   return enviarDoAtendente(env, numero, email, dados);
 }

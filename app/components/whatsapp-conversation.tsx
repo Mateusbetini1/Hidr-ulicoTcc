@@ -20,9 +20,12 @@ type Estado = {
   modo: ModoAtendimento;
   atendenteEmail: string | null;
   janelaAbertaAte: number | null;
+  atendimentoHumano: boolean;
   mensagens: MensagemWhatsapp[];
   maisAntigas: boolean;
 };
+
+const textoAtendimentoDesligado = 'O atendimento humano está desligado no momento.';
 
 const entregaLabels: Record<EntregaWhatsapp, string> = {
   enviando: 'Enviando…',
@@ -59,6 +62,8 @@ function mesclar(atual: Estado | null, nova: ConversaWhatsapp): Estado {
     modo: nova.modo,
     atendenteEmail: nova.atendente_email,
     janelaAbertaAte: nova.janela_aberta_ate,
+    // Sem o campo (Worker anterior), o painel continua oferecendo "Assumir conversa".
+    atendimentoHumano: nova.atendimento_humano !== false,
     mensagens: [...antigas, ...nova.mensagens],
     maisAntigas: antigas.length && atual ? atual.maisAntigas : nova.mais,
   };
@@ -166,6 +171,8 @@ export function WhatsappConversation({
       await carregar();
     } catch (actionError) {
       setErro(actionError instanceof Error ? actionError.message : 'Falha ao atualizar a conversa.');
+      // A chave pode ter sido desligada com a tela aberta: a consulta atualiza o botão.
+      if (acao === 'assumir') await carregar();
     } finally {
       setAgindo(false);
     }
@@ -207,6 +214,7 @@ export function WhatsappConversation({
 
   const modo = conversa?.modo ?? 'bot';
   const comigo = modo === 'humano' && conversa?.atendenteEmail === adminEmail;
+  const atendimentoHumano = conversa?.atendimentoHumano ?? true;
   const janelaAberta = Boolean(conversa?.janelaAbertaAte && agora !== null && agora < conversa.janelaAbertaAte);
   const situacao = modo === 'aguardando'
     ? 'Cliente aguardando atendente'
@@ -223,11 +231,13 @@ export function WhatsappConversation({
           <p className={`conversation-mode mode-${modo}`} role="status">{situacao}</p>
         </div>
         <div className="conversation-actions">
-          {!comigo && (
+          {!comigo && (atendimentoHumano ? (
             <button className="primary-button" type="button" disabled={agindo || !conversa} onClick={() => void agir('assumir')}>
               Assumir conversa
             </button>
-          )}
+          ) : (
+            <p className="conversation-off">{textoAtendimentoDesligado}</p>
+          ))}
           {modo !== 'bot' && (
             <button className="secondary-button" type="button" disabled={agindo} onClick={() => void agir('devolver')}>
               Devolver ao bot
@@ -311,9 +321,11 @@ export function WhatsappConversation({
             </form>
           ) : (
             <p className="chat-hint">
-              {modo === 'aguardando'
-                ? 'O cliente pediu atendimento e o bot está pausado. Assuma a conversa para responder.'
-                : 'Para responder pelo painel, assuma a conversa. O bot para de responder enquanto ela estiver com você.'}
+              {!atendimentoHumano
+                ? 'O bot responde a próxima mensagem do cliente.'
+                : modo === 'aguardando'
+                  ? 'O cliente pediu atendimento e o bot está pausado. Assuma a conversa para responder.'
+                  : 'Para responder pelo painel, assuma a conversa. O bot para de responder enquanto ela estiver com você.'}
             </p>
           )}
         </>
