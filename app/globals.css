@@ -3045,3 +3045,50 @@ img.catalog-image {
     animation: none;
   }
 }
+
+/* Botão "Avisos sonoros" na barra lateral do sistema */
+.avisos-toggle {
+  width: 100%;
+  margin-top: auto;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.avisos-toggle small {
+  display: block;
+  margin-top: 2px;
+  color: #b9d0e5;
+  font-size: 12px;
+  font-weight: 400;
+}
+.avisos-toggle.avisos-ligados {
+  border-color: var(--yellow);
+}
+.avisos-toggle.avisos-ligados svg,
+.avisos-toggle.avisos-ligados small {
+  color: var(--yellow);
+}
+.avisos-toggle:focus-visible {
+  outline: 3px solid var(--yellow);
+  outline-offset: 2px;
+}
+.avisos-toggle + .sr-only + .profile {
+  margin-top: 14px;
+}
+@media (max-width: 900px) {
+  .avisos-toggle {
+    justify-content: center;
+  }
+}
+@media (max-width: 640px) {
+  .avisos-toggle {
+    justify-content: flex-start;
+    margin-top: 10px;
+  }
+  .avisos-toggle span {
+    display: block;
+  }
+}
