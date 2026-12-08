@@ -57,9 +57,16 @@ webhook da WhatsApp Cloud API em `https://wg-whatsapp-bot.<subdomínio>.workers.
   de timeout, 429 ou 5xx, a nova tentativa usa o modelo reserva `GEMINI_RESERVA_MODEL`
   (`gemini-3.1-flash-lite`), que tem capacidade e cota próprias e devolve a mesma saída estruturada;
   resposta fora do formato repete o modelo principal. O log `whatsapp_gemini_nova_tentativa` traz o
-  modelo usado; reserva inexistente (404) gera `whatsapp_gemini_reserva_inexistente`. Se falhar de novo, o cliente recebe a mensagem de indisponibilidade,
-  mas o que ele escreveu fica no histórico e segue junto com a próxima mensagem. Campos longos
-  demais são cortados no limite, sem descartar a resposta.
+  modelo usado; reserva inexistente (404) gera `whatsapp_gemini_reserva_inexistente`. Se falhar de
+  novo, não há mensagem de indisponibilidade: o código responde sem o Gemini (log
+  `whatsapp_gemini_pergunta_reserva`, com o motivo e o dado perguntado ou `encerramento`). O dado
+  perguntado por último (a pergunta fixa reconhecida ou, se veio do Gemini, o primeiro que faltava) é
+  pulado, e o bot faz a pergunta fixa do dado seguinte que falta, sempre adiante na ordem serviço
+  (com os botões), aplicação, quantidade, medidas, problema e prazo. Sem mais nenhum, o texto do
+  cliente vale como esse último dado e a triagem segue o encerramento normal (confirmação do prazo,
+  empresa e resumo), também sem o Gemini. O que o cliente escreveu fica no histórico, e na próxima
+  mensagem o Gemini recebe a conversa completa e a reinterpreta. Campos longos demais são cortados
+  no limite, sem descartar a resposta.
 - Quando o cliente diz, de qualquer forma, que não sabe ou não tem a informação ("nem ideia",
   "num sei", "não faço ideia", inclusive com erros de digitação), o Gemini é instruído a deixar o
   campo vazio. O Worker reforça com uma lista das variações comuns e também grava como vazios

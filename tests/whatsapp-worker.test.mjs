@@ -55,6 +55,15 @@ const respostaGemini = (reply, extra = {}) => Response.json({
     reply, triage: triagem(), readyForReview: false, handoffRequested: false, ...extra,
   }) }] } }],
 });
+// Perguntas fixas enviadas pelo código quando o Gemini falha nas duas tentativas.
+const reservaDoServico = 'Para eu encaminhar certo, escolha uma das opções abaixo.';
+const perguntasDeReserva = {
+  aplicacao: 'Qual é a aplicação ou o equipamento em que o cilindro é usado?',
+  quantidade: 'Quantos cilindros ou peças são?',
+  medidas: 'Você tem as medidas ou alguma identificação do cilindro (diâmetro, curso ou modelo)? Se não souber, é só responder "não sei".',
+  problema: 'Qual é o problema ou o motivo do serviço?',
+  prazoDesejado: 'Para quando você precisa do serviço?',
+};
 
 // Supabase simulado: respostas como as do PostgREST para as funções da migração 202609010009.
 const supabase = {
@@ -247,7 +256,7 @@ test('texto vazio e reinício respondem sem chamar o Gemini', async (t) => {
   assert.equal(chamadas.gemini.length, 1);
 });
 
-test('resposta inválida ou indisponível do Gemini, mesmo após nova tentativa, envia a mensagem padrão', async (t) => {
+test('resposta inválida ou indisponível do Gemini, mesmo após nova tentativa: o código faz a próxima pergunta da triagem', async (t) => {
   const env = ambiente();
   const falhas = [
     () => Response.json({}, { status: 500 }),
@@ -260,15 +269,20 @@ test('resposta inválida ou indisponível do Gemini, mesmo após nova tentativa,
   const { chamadas, logs } = simularRede(t, { gemini: (_, n) => falhas[Math.ceil(n / 2) - 1]() });
   for (let i = 0; i < falhas.length; i++) await enviarMensagem(env, `wamid.${i}`, `mensagem ${i}`);
   assert.equal(chamadas.gemini.length, 2 * falhas.length);
-  assert.equal(chamadas.enviadas.length, falhas.length);
-  assert.ok(chamadas.enviadas.every((e) => /não consegui responder/.test(e.texto)));
+  // Em ordem fixa, sempre adiante: serviço (com os botões), aplicação, quantidade, medidas, problema.
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [
+    reservaDoServico, perguntasDeReserva.aplicacao, perguntasDeReserva.quantidade, perguntasDeReserva.medidas, perguntasDeReserva.problema,
+  ]);
+  assert.equal(chamadas.enviadas[0].tipo, 'interactive', 'o serviço vai com os botões');
   assert.equal(logs.warn.filter(([evento]) => evento === 'whatsapp_gemini_nova_tentativa').length, falhas.length);
   assert.equal(logs.warn.filter(([evento]) => evento === 'whatsapp_gemini_falhou').length, falhas.length);
-  // Nada do que o cliente escreveu se perde: as mensagens sem resposta ficam juntas no histórico.
+  const reservas = logs.warn.filter(([evento]) => evento === 'whatsapp_gemini_pergunta_reserva').map(([, dados]) => dados);
+  assert.deepEqual(reservas[0], { contato: '***0000', motivo: 'HTTP 500', campo: 'servico' });
+  assert.deepEqual(reservas.map((r) => r.campo), ['servico', 'aplicacao', 'quantidade', 'medidas', 'problema']);
+  // Nada do que o cliente escreveu se perde: cada mensagem fica no histórico, seguida da pergunta.
   const historico = JSON.parse(env.DB.linhas('conversas')[0].mensagens);
-  assert.equal(historico.length, 1);
-  assert.equal(historico[0].role, 'user');
-  for (let i = 0; i < falhas.length; i++) assert.match(historico[0].content, new RegExp(`mensagem ${i}`));
+  assert.equal(historico.length, 2 * falhas.length);
+  assert.deepEqual(historico.filter((m) => m.role === 'user').map((m) => m.content), falhas.map((_, i) => `mensagem ${i}`));
 });
 
 test('reply vazia só é aceita quando a conversa vai ser encerrada', async (t) => {
@@ -277,7 +291,7 @@ test('reply vazia só é aceita quando a conversa vai ser encerrada', async (t) 
     gemini: (body) => (/custa/.test(body.contents.at(-1).parts[0].text) ? respostaGemini('', { handoffRequested: true }) : respostaGemini('')),
   });
   await enviarMensagem(env, 'wamid.1', 'oi');
-  assert.match(chamadas.enviadas[0].texto, /não consegui responder/);
+  assert.equal(chamadas.enviadas[0].texto, reservaDoServico);
   await enviarMensagem(env, 'wamid.2', 'quanto custa?');
   assert.match(chamadas.enviadas[1].texto, /^Certo! Vou encaminhar sua conversa/);
   assert.notEqual(env.DB.linhas('conversas')[0].encerrada_em, null);
@@ -504,20 +518,21 @@ test('falha momentânea do Gemini é repetida uma vez e o cliente recebe a respo
   }
 });
 
-test('se o Gemini falhar de vez, a medida informada segue para a próxima consulta', async (t) => {
+test('se o Gemini falhar de vez, a medida informada fica no histórico e segue para a próxima consulta', async (t) => {
   const env = ambiente();
   let fora = true;
   const { chamadas } = simularRede(t, { gemini: () => (fora ? Response.json({}, { status: 503 }) : comMedida()) });
   await enviarMensagem(env, 'wamid.1', medida);
-  assert.match(chamadas.enviadas[0].texto, /não consegui responder/);
+  assert.equal(chamadas.enviadas[0].texto, reservaDoServico);
   fora = false;
   await enviarMensagem(env, 'wamid.2', 'oi?');
-  const ultima = chamadas.gemini.at(-1).contents.at(-1);
-  assert.equal(ultima.role, 'user');
-  assert.equal(ultima.parts[0].text, `${medida}\noi?`);
+  const contents = chamadas.gemini.at(-1).contents;
+  assert.deepEqual(contents.map((c) => c.role), ['user', 'model', 'user']);
+  assert.equal(contents[0].parts[0].text, medida);
+  assert.equal(contents.at(-1).parts[0].text, 'oi?');
   assert.equal(chamadas.enviadas[1].texto, 'Qual é o problema do cilindro?');
   const historico = JSON.parse(env.DB.linhas('conversas')[0].mensagens);
-  assert.deepEqual(historico.map((m) => m.role), ['user', 'assistant']);
+  assert.deepEqual(historico.map((m) => m.role), ['user', 'assistant', 'user', 'assistant']);
 });
 
 test('aceita JSON do Gemini dentro de bloco de código e corta campos longos sem perder a resposta', async (t) => {
@@ -2424,7 +2439,6 @@ test('limpeza diária apaga o histórico e os modos "bot" com mais de 30 dias', 
 // Nova tentativa também depois de um timeout do Gemini (8 s + 8 s), dentro do prazo de 22 s.
 // O timeout é simulado: a consulta avança o relógio e falha como o AbortSignal.timeout falharia.
 const timeoutDoGemini = () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
-const falhaPadrao = 'Desculpe, não consegui responder agora. Tente de novo em alguns minutos.';
 
 test('timeout do Gemini ganha uma nova tentativa e o cliente recebe a resposta normal', async (t) => {
   const env = ambiente();
@@ -2447,16 +2461,19 @@ test('timeout do Gemini ganha uma nova tentativa e o cliente recebe a resposta n
   assert.deepEqual(chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'], 'depois do timeout, a nova tentativa vai para o modelo reserva');
 });
 
-test('dois timeouts seguidos: o cliente recebe a mensagem de falha e o texto segue na próxima consulta', async (t) => {
+test('dois timeouts seguidos: o código pergunta o próximo dado e o texto fica no histórico', async (t) => {
   const env = ambiente();
   let agora = Date.UTC(2026, 11, 4, 17, 33);
   t.mock.method(Date, 'now', () => agora);
   const { chamadas, logs } = simularRede(t, { gemini: () => { agora += 8_000; timeoutDoGemini(); } });
   await enviarMensagem(env, 'wamid.1', '12');
   assert.equal(chamadas.gemini.length, 2);
-  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [reservaDoServico]);
   assert.ok(logs.warn.some(([evento, dados]) => evento === 'whatsapp_gemini_falhou' && dados.motivo === 'gemini_indisponivel'));
-  assert.deepEqual(JSON.parse(env.DB.linhas('conversas')[0].mensagens), [{ role: 'user', content: '12' }]);
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_pergunta_reserva')[1], { contato: '***0000', motivo: 'gemini_indisponivel', campo: 'servico' });
+  const historico = JSON.parse(env.DB.linhas('conversas')[0].mensagens);
+  assert.deepEqual(historico[0], { role: 'user', content: '12' });
+  assert.ok(historico[1].role === 'assistant' && historico[1].content.startsWith(reservaDoServico));
 });
 
 test('a nova tentativa só começa se couber inteira no prazo de 22 s', async (t) => {
@@ -2467,7 +2484,7 @@ test('a nova tentativa só começa se couber inteira no prazo de 22 s', async (t
   const { chamadas, logs } = simularRede(t, { gemini: () => { agora += 15_000; return Response.json({}, { status: 503 }); } });
   await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
   assert.equal(chamadas.gemini.length, 1);
-  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [reservaDoServico]);
   assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_sem_nova_tentativa')[1], { motivo: 'HTTP 503', decorridoMs: 15_000 });
   assert.ok(!logs.warn.some(([evento]) => evento === 'whatsapp_gemini_nova_tentativa'));
 });
@@ -2487,7 +2504,7 @@ test('sem prazo para outra consulta na mesma mensagem, o Gemini não é chamado 
   await enviarMensagem(env, 'wamid.1', 'azul');
   await enviarMensagem(env, 'wamid.2', 'verde');
   assert.equal(chamadas.gemini.length, 2);
-  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Pode explicar melhor a aplicação?', falhaPadrao]);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Pode explicar melhor a aplicação?', perguntasDeReserva.quantidade]);
   assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_sem_prazo')[1], { decorridoMs: 20_000 });
 });
 
@@ -2526,15 +2543,80 @@ test('resposta fora do formato repete o modelo principal; sem reserva configurad
   }
 });
 
-test('modelo reserva inexistente (404): o cliente recebe a mensagem de falha e o log avisa', async (t) => {
+test('modelo reserva inexistente (404): o código faz a pergunta seguinte e o log avisa', async (t) => {
   const env = ambiente();
   const { chamadas, logs } = simularRede(t, {
     gemini: (_, n, modelo) => Response.json({}, { status: modelo === 'gemini-3.1-flash-lite' ? 404 : 503 }),
   });
   await enviarMensagem(env, 'wamid.1', 'Preciso fabricar um cilindro');
   assert.deepEqual(chamadas.modelos, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
-  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [falhaPadrao]);
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), [reservaDoServico]);
   assert.deepEqual(logs.error.find(([evento]) => evento === 'whatsapp_gemini_reserva_inexistente')[1], { modelo: 'gemini-3.1-flash-lite' });
+});
+
+// Sem a mensagem "Desculpe, não consegui responder agora": o código conduz a triagem sem o Gemini.
+test('503 nas duas tentativas no meio da triagem: pergunta o próximo dado e o Gemini reinterpreta depois', async (t) => {
+  const env = ambiente();
+  let fora = false;
+  const { chamadas, logs } = simularRede(t, {
+    gemini: (body) => {
+      if (fora) return Response.json({}, { status: 503 });
+      return body.contents.length === 1
+        ? respostaGemini('Qual é a aplicação do cilindro?', { nextQuestionField: 'aplicacao' })
+        : respostaGemini('Quais as medidas da haste?', { triage: triagem({ aplicacao: 'Prensa', quantidade: '2' }), nextQuestionField: 'medidas' });
+    },
+  });
+  await enviarMensagem(env, 'wamid.1', 'Preciso reformar um cilindro');
+  fora = true;
+  await enviarMensagem(env, 'wamid.2', 'É de uma prensa');
+  // A aplicação acabou de ser respondida: a pergunta seguinte é a quantidade.
+  assert.deepEqual(chamadas.enviadas.map((e) => e.texto), ['Qual é a aplicação do cilindro?', perguntasDeReserva.quantidade]);
+  assert.deepEqual(chamadas.modelos.slice(1), ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'], 'as duas tentativas falharam');
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_pergunta_reserva')[1], { contato: '***0000', motivo: 'HTTP 503', campo: 'quantidade' });
+  const salva = env.DB.linhas('conversas')[0];
+  assert.equal(JSON.parse(salva.triagem).aplicacao, '', 'sem o Gemini, o código não interpreta a resposta');
+
+  // Na mensagem seguinte, o Gemini recebe o histórico completo, inclusive a resposta sem interpretação.
+  fora = false;
+  await enviarMensagem(env, 'wamid.3', '2');
+  const contents = chamadas.gemini.at(-1).contents;
+  assert.deepEqual(contents.map((c) => [c.role, c.parts[0].text]), [
+    ['user', 'Preciso reformar um cilindro'], ['model', 'Qual é a aplicação do cilindro?'],
+    ['user', 'É de uma prensa'], ['model', perguntasDeReserva.quantidade], ['user', '2'],
+  ]);
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Quais as medidas da haste?');
+  assert.equal(JSON.parse(env.DB.linhas('conversas')[0].triagem).aplicacao, 'Prensa');
+  assert.ok(!chamadas.enviadas.some((e) => /não consegui responder/.test(e.texto)));
+});
+
+test('503 nas duas tentativas no último dado: segue para a empresa e o encerramento com resumo, sem o Gemini', async (t) => {
+  const env = ambiente();
+  let fora = false;
+  const quaseCompleta = triagem({ aplicacao: 'Prensa', quantidade: '2', medidas: 'Haste 50 mm', problema: 'Vazamento' });
+  const { chamadas, logs } = simularRede(t, {
+    gemini: () => (fora ? Response.json({}, { status: 503 }) : respostaGemini('E qual é o prazo desejado?', { triage: quaseCompleta, nextQuestionField: 'prazoDesejado' })),
+  });
+  await enviarMensagem(env, 'wamid.1', 'Reforma de 2 cilindros de prensa, haste 50 mm, com vazamento');
+  fora = true;
+  await enviarMensagem(env, 'wamid.2', '15 dias');
+  // Era o último dado: o texto do cliente vale como prazo e vem a pergunta da empresa (uma única vez).
+  assert.equal(chamadas.enviadas.at(-1).texto, perguntaEmpresa);
+  assert.equal(JSON.parse(env.DB.linhas('conversas')[0].triagem).prazoDesejado, '15 dias');
+  assert.deepEqual(logs.warn.find(([evento]) => evento === 'whatsapp_gemini_pergunta_reserva')[1], { contato: '***0000', motivo: 'HTTP 503', campo: 'encerramento' });
+
+  // A resposta da empresa também sem o Gemini: o encerramento normal, com o resumo e o pedido criado.
+  await enviarMensagem(env, 'wamid.3', 'Metalúrgica Silva');
+  const encerramento = chamadas.enviadas.at(-1).texto;
+  assert.match(encerramento, /^Obrigado! Já tenho as informações/);
+  for (const linha of ['• Aplicação: Prensa', '• Quantidade: 2', '• Medidas: Haste 50 mm', '• Problema: Vazamento', '• Prazo desejado: 15 dias']) {
+    assert.ok(encerramento.includes(linha), linha);
+  }
+  assert.match(encerramento, /Metalúrgica Silva/);
+  assert.notEqual(env.DB.linhas('conversas')[0].encerrada_em, null);
+  assert.equal(env.DB.linhas('pedidos').length, 1);
+  assert.equal(chamadas.gemini.length, 5, 'uma consulta boa e duas mensagens com duas tentativas cada');
+  assert.equal(logs.warn.filter(([evento]) => evento === 'whatsapp_gemini_pergunta_reserva').length, 2);
+  assert.ok(!chamadas.enviadas.some((e) => /não consegui responder/.test(e.texto)));
 });
 
 // Aviso por e-mail à equipe quando a conversa entra em 'aguardando' (Resend, direto do Worker).
