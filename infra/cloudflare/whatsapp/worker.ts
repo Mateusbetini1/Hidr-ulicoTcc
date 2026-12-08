@@ -89,7 +89,6 @@ const nomesDosCampos: Record<(typeof camposDaTriagem)[number], string> = {
 const textos = {
   reiniciada: 'Conversa reiniciada. Me conte: qual serviço você precisa para o seu cilindro hidráulico?',
   somenteTexto: 'Por enquanto eu só consigo ler mensagens de texto. Pode me escrever o que você precisa?',
-  falha: 'Desculpe, não consegui responder agora. Tente de novo em alguns minutos.',
   pedidoRecebido: 'Seu pedido já foi recebido, e a equipe comercial da WG Hidráulica vai responder por aqui. ' +
     'Se quiser, você pode acrescentar uma informação ao pedido ou começar uma nova solicitação.',
   pedirComplemento: 'Pode escrever a informação que você quer acrescentar ao seu pedido.',
@@ -1492,6 +1491,59 @@ const perguntaDoServico = (texto: string): Conteudo => ({
 // O histórico guarda as opções, para o Gemini saber o que foi oferecido.
 const textoDaPerguntaDoServico = (texto: string) => `${texto} (opções: ${botoesDeServico.map((b) => b.title).join(', ')})`;
 
+// Perguntas fixas para quando o Gemini falha nas duas tentativas: o serviço usa os botões; os demais
+// dados, um texto curto. A ordem é a de camposDaTriagem.
+const perguntasDeReserva: Record<(typeof camposTexto)[number], string> = {
+  aplicacao: 'Qual é a aplicação ou o equipamento em que o cilindro é usado?',
+  quantidade: 'Quantos cilindros ou peças são?',
+  medidas: 'Você tem as medidas ou alguma identificação do cilindro (diâmetro, curso ou modelo)? Se não souber, é só responder "não sei".',
+  problema: 'Qual é o problema ou o motivo do serviço?',
+  prazoDesejado: 'Para quando você precisa do serviço?',
+};
+
+// Dado que ainda falta: vazio e não marcado como "não informado". O serviço deixa de faltar depois
+// de os botões serem enviados duas vezes (como no fluxo com o Gemini).
+function campoPendente(campo: CampoDaTriagem, triagem: Triagem, controle: Controle) {
+  if (controle.semResposta.includes(campo)) return false;
+  if (campo === 'servico') return triagem.servico === 'nao_sei' && (controle.esclarecimentos.servico ?? 0) < 2;
+  return !triagem[campo];
+}
+
+// Dado perguntado pela última mensagem do bot, quando ela é uma das perguntas fixas.
+function campoDaPerguntaFixa(conteudo: string): CampoDaTriagem | null {
+  if (conteudo.endsWith(textoDaPerguntaDoServico(''))) return 'servico';
+  return camposTexto.find((campo) => conteudo.endsWith(perguntasDeReserva[campo])) ?? null;
+}
+
+// Resposta sem o Gemini: o cliente provavelmente respondeu ao dado perguntado por último (a pergunta
+// fixa reconhecida ou, se a pergunta veio do Gemini, o primeiro dado que faltava), então esse dado é
+// pulado e a próxima pergunta é a do dado seguinte que falta, sempre adiante na ordem fixa (falhas
+// seguidas não voltam a um dado anterior). Sem mais nenhum, o texto do cliente vale como esse último
+// dado e a triagem segue para o encerramento normal (prazo, empresa e resumo). Na mensagem seguinte,
+// o Gemini recebe o histórico completo e reinterpreta a conversa.
+function respostaSemGemini(
+  triagem: Triagem, controle: Controle, ultimaDoBot: string | null, textoDoCliente: string,
+  marcadoAgora: CampoDaTriagem | null,
+): { campo: CampoDaTriagem | null; resultado: Extract<RespostaGemini, { ok: true }> } {
+  const pendentes = camposDaTriagem.filter((campo) => campoPendente(campo, triagem, controle));
+  // Dado marcado como "não informado" nesta mensagem: foi a ele que o cliente respondeu.
+  const perguntado = marcadoAgora ?? (ultimaDoBot === null ? null : campoDaPerguntaFixa(ultimaDoBot) ?? pendentes[0] ?? null);
+  const posicao = perguntado === null ? -1 : camposDaTriagem.indexOf(perguntado);
+  const proximo = pendentes.find((campo) => camposDaTriagem.indexOf(campo) > posicao) ?? null;
+  const nova = { ...triagem };
+  if (!proximo && perguntado && perguntado !== 'servico' && !nova[perguntado]) {
+    nova[perguntado] = valorLivre(textoDoCliente).slice(0, perguntado === 'quantidade' ? 80 : 250).trim();
+  }
+  const resposta = proximo === null ? '' : proximo === 'servico' ? textos.escolhaServico : perguntasDeReserva[proximo];
+  return {
+    campo: proximo,
+    resultado: {
+      ok: true, resposta, triagem: nova, readyForReview: proximo === null, handoffRequested: false,
+      perguntaSobre: proximo, semSentido: null, empresa: '',
+    },
+  };
+}
+
 // Copia a conversa encerrada para pedidos e liga a conversa ao pedido. Só uma execução vence:
 // a cópia exige que a conversa ainda não tenha pedido. O pedido entra na fila de envio ao Supabase
 // quando o encerramento é recente (até 1 h); encerramentos antigos, de antes da integração, ficam
@@ -1744,14 +1796,17 @@ async function responder(recebida: Recebida, env: Env, inicio = Date.now()): Pro
     const gemini = await consultarGemini(env, mensagens, triagemBase, controle.semResposta, inicio);
     if (!gemini.ok) {
       console.warn('whatsapp_gemini_falhou', { motivo: gemini.erro, contato });
-      // Guarda o que o cliente escreveu para a próxima consulta não perder o dado informado.
-      const guardado = await salvar(
-        env.DB, recebida.de, linha ? linha.versao : null, { mensagens, triagem: triagemBase },
-        { readyForReview: false, handoffRequested: false }, null, prazoEmConfirmacao, controle, agora, dadosDoContato(),
-      );
-      if (!guardado) return 'conflito';
-      await enviar(env, recebida.de, textos.falha);
-      return 'ok';
+      // Sem o Gemini, o código responde com a próxima pergunta da triagem (ou segue para o
+      // encerramento). O texto do cliente fica no histórico, e o Gemini o reinterpreta na próxima mensagem.
+      const ultimaDoBot = anterior.mensagens.findLast((m) => m.role === 'assistant')?.content ?? null;
+      const reserva = respostaSemGemini(triagemBase, controle, ultimaDoBot, textoDoCliente, [...marcadosAgora].at(-1) ?? null);
+      console.warn('whatsapp_gemini_pergunta_reserva', { contato, motivo: gemini.erro, campo: reserva.campo ?? 'encerramento' });
+      if (reserva.campo === 'servico') {
+        textoDosBotoes = textos.escolhaServico;
+        controle.esclarecimentos.servico = (controle.esclarecimentos.servico ?? 0) + 1;
+      }
+      resultado = reserva.resultado;
+      break;
     }
     // O código decide o serviço escolhido por botão e os dados sem resposta. Um dado "não informado"
     // volta a valer quando o cliente o informa nesta mensagem; caso contrário, continua vazio.
