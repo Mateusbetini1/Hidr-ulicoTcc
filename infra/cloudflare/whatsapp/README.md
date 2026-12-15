@@ -139,7 +139,7 @@ Comportamento:
   (`true` ou `false`), e o painel mostra esse aviso no lugar do botão "Assumir conversa".
   "Devolver ao bot" continua funcionando.
 - Com `ATENDIMENTO_HUMANO = "ligado"`, o pedido de atendente encerra a triagem com
-  "Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui." e o resumo; depois
+  "Certo! Um atendente da Hidráulica Modelo vai continuar esta conversa por aqui." e o resumo; depois
   desse envio, a conversa fica `aguardando`. A solicitação vai ao painel como antes. Desligado
   (padrão), o pedido de atendente continua como era e o bot não pausa sozinho.
 - Com a chave ligada, um pedido de atendente reconhecido pelo Worker nas 24 horas depois do
@@ -314,7 +314,7 @@ Secrets, cadastrados com `wrangler secret put`:
 | `SUPABASE_WHATSAPP_SECRET` | Segredo do WhatsApp, gerado pelo passo 3 de `docs/whatsapp-supabase.md`; só o hash fica no banco |
 | `PAINEL_WHATSAPP_SECRET` | Texto aleatório (64 caracteres hex), cadastrado com o mesmo valor neste Worker e no Worker do site; assina as chamadas de `/painel/` |
 | `RESEND_API_KEY` | Chave do Resend (`re_...`) com permissão de envio, só para o bot |
-| `WG_NOTIFICACAO_REMETENTE` | Remetente do aviso, por exemplo `WG Hidráulica <onboarding@resend.dev>` (com esse remetente de teste, o destinatário precisa ser o e-mail da conta Resend) |
+| `WG_NOTIFICACAO_REMETENTE` | Remetente do aviso, por exemplo `Hidráulica Modelo <onboarding@resend.dev>` (com esse remetente de teste, o destinatário precisa ser o e-mail da conta Resend) |
 | `WG_NOTIFICACAO_DESTINATARIO` | Um único e-mail da equipe |
 
 Sem os dois secrets do Supabase, o atendimento funciona normalmente e os pedidos esperam na fila.

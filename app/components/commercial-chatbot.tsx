@@ -11,13 +11,14 @@ import {
   triageDescription,
   type Triage,
 } from '../lib/commercial-triage';
+import { MARCA_NOME, MARCA_SIGLA } from '../lib/marca';
 import { maskBrazilPhone } from '../lib/phone';
 
 type Message = { role: 'assistant' | 'user'; content: string };
 
 const welcome: Message = {
   role: 'assistant',
-  content: 'Olá! Sou o assistente de triagem da WG Hidráulica. Conte o que você precisa fabricar, reformar ou verificar em um cilindro hidráulico.',
+  content: `Olá! Sou o assistente de triagem da ${MARCA_NOME}. Conte o que você precisa fabricar, reformar ou verificar em um cilindro hidráulico.`,
 };
 
 export function CommercialChatbot() {
@@ -99,14 +100,14 @@ export function CommercialChatbot() {
 
   if (available === null) return <section className="chatbot-card chatbot-unavailable"><p>Preparando o atendimento…</p></section>;
   if (!available) return <section className="chatbot-card chatbot-unavailable"><p className="public-kicker">Atendimento guiado</p><h2>Assistente temporariamente indisponível</h2><p>Você ainda pode enviar sua necessidade pelo formulário convencional.</p><Link href="/contato">Abrir formulário de orçamento</Link></section>;
-  if (sent) return <section className="chatbot-card chatbot-unavailable"><p className="public-kicker">Solicitação recebida</p><h2>Atendimento encaminhado</h2><p>A equipe WG analisará as informações e entrará em contato. O envio não confirma preço, compatibilidade ou prazo de entrega.</p><Link href="/">Voltar ao site</Link></section>;
+  if (sent) return <section className="chatbot-card chatbot-unavailable"><p className="public-kicker">Solicitação recebida</p><h2>Atendimento encaminhado</h2><p>A equipe da {MARCA_NOME} analisará as informações e entrará em contato. O envio não confirma preço, compatibilidade ou prazo de entrega.</p><Link href="/">Voltar ao site</Link></section>;
 
   const missing = pendingFields(triage);
   return <section className="chatbot-card">
-    <header className="chatbot-heading"><div><p className="public-kicker">Assistente WG</p><h2>Triagem comercial</h2></div><span><i /> Online</span></header>
+    <header className="chatbot-heading"><div><p className="public-kicker">Assistente {MARCA_SIGLA}</p><h2>Triagem comercial</h2></div><span><i /> Online</span></header>
     <div className="chatbot-messages" aria-live="polite">
-      {messages.map((item, index) => <div key={`${item.role}-${index}`} className={`chat-message ${item.role}`}><span>{item.role === 'assistant' ? 'WG' : 'Você'}</span><p>{item.content}</p></div>)}
-      {busy && <div className="chat-message assistant"><span>WG</span><p>Organizando as informações…</p></div>}
+      {messages.map((item, index) => <div key={`${item.role}-${index}`} className={`chat-message ${item.role}`}><span>{item.role === 'assistant' ? MARCA_SIGLA : 'Você'}</span><p>{item.content}</p></div>)}
+      {busy && <div className="chat-message assistant"><span>{MARCA_SIGLA}</span><p>Organizando as informações…</p></div>}
       <div ref={end} />
     </div>
     <form className="chatbot-composer" onSubmit={send}>
@@ -124,7 +125,7 @@ export function CommercialChatbot() {
         ['name', 'Nome', 'text', 120, true], ['company', 'Empresa', 'text', 160, false],
         ['phone', 'WhatsApp', 'tel', 30, true], ['email', 'E-mail', 'email', 180, false],
       ] as const).map(([key, label, type, max, required]) => <label key={key}>{label}{required ? ' *' : ' (opcional)'}<input type={type} value={contact[key]} maxLength={key === 'phone' ? 15 : max} minLength={key === 'phone' ? 14 : key === 'name' ? 2 : undefined} inputMode={key === 'phone' ? 'tel' : undefined} placeholder={key === 'phone' ? '(14) 99999-9999' : undefined} required={required} onChange={event => setContact({ ...contact, [key]: key === 'phone' ? maskBrazilPhone(event.target.value) : event.target.value })} /></label>)}</fieldset>
-      <label className="triage-confirm"><input type="checkbox" required />Revisei os dados e autorizo o encaminhamento desta solicitação à equipe WG.</label>
+      <label className="triage-confirm"><input type="checkbox" required />Revisei os dados e autorizo o encaminhamento desta solicitação à equipe da {MARCA_NOME}.</label>
       <details><summary>Ver texto que será enviado</summary><pre>{triageDescription(description, triage)}</pre></details>
       <label className="quote-honeypot" aria-hidden="true">Site<input tabIndex={-1} autoComplete="off" value={contact.website} onChange={event => setContact({ ...contact, website: event.target.value })} /></label>
       {challenge.widget}

@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Triagem comercial: preserva a identidade azul e amarela da WG. */
+/* Triagem comercial: preserva a identidade azul e amarela da marca. */
 .triage-layout {
   max-width: 1100px;
   margin: auto;
@@ -1576,7 +1576,7 @@ h1 {
   }
 }
 
-/* Site público — linguagem visual do protótipo WG Hidráulica */
+/* Site público — linguagem visual do protótipo Hidráulica Modelo */
 .public-site {
   min-height: 100vh;
   background: #fff;

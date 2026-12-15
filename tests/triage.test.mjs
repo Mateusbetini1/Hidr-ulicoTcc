@@ -11,7 +11,8 @@ async function source(path, replacements = {}) {
   return 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
 }
 const countUrl = await source('../app/lib/character-count.ts');
-const domainUrl = await source('../app/lib/commercial-triage.ts', { './character-count': countUrl });
+const marcaUrl = await source('../app/lib/marca.ts');
+const domainUrl = await source('../app/lib/commercial-triage.ts', { './character-count': countUrl, './marca': marcaUrl });
 const domain = await import(domainUrl);
 const actionUrl = await source('../app/lib/turnstile-action.ts');
 const verifyUrl = await source('../app/lib/verify-quote-challenge.ts', { './turnstile-action': actionUrl });

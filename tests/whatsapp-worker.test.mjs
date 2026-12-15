@@ -76,7 +76,7 @@ const idDaSolicitacao = '00000000-0000-4000-8000-000000000001';
 // Aviso por e-mail da conversa aguardando atendente (Resend simulado).
 const avisoPorEmail = {
   RESEND_API_KEY: 're_chave_ficticia',
-  WG_NOTIFICACAO_REMETENTE: 'WG Hidráulica <onboarding@resend.dev>',
+  WG_NOTIFICACAO_REMETENTE: 'Hidráulica Modelo <onboarding@resend.dev>',
   WG_NOTIFICACAO_DESTINATARIO: 'equipe.wg.teste@gmail.com',
   PAINEL_ORIGEM: 'https://painel.exemplo.test',
 };
@@ -216,7 +216,7 @@ test('responde 200 antes de consultar o Gemini e envia a resposta com o históri
 
   const [pedido] = chamadas.gemini;
   assert.deepEqual(pedido.contents, [{ role: 'user', parts: [{ text: 'Preciso reformar um cilindro' }] }]);
-  assert.match(pedido.systemInstruction.parts[0].text, /WG Hidráulica/);
+  assert.match(pedido.systemInstruction.parts[0].text, /Hidráulica Modelo/);
   assert.match(pedido.systemInstruction.parts[0].text, /Estado atual validado: \{"servico":"nao_sei"/);
   assert.equal(pedido.generationConfig.responseMimeType, 'application/json');
   assert.deepEqual(chamadas.enviadas[0].corpo, {
@@ -326,7 +326,7 @@ for (const [sinal, extra] of [['readyForReview', { readyForReview: true }], ['ha
     }
     assert.equal(chamadas.enviadas.length, 1);
     assert.doesNotMatch(chamadas.enviadas[0].texto, /\?/);
-    assert.match(chamadas.enviadas[0].texto, /equipe comercial da WG Hidráulica/);
+    assert.match(chamadas.enviadas[0].texto, /equipe comercial da Hidráulica Modelo/);
     const [conversa] = env.DB.linhas('conversas');
     assert.equal(conversa.encerrada_em, agora);
     assert.ok(logs.info.some(([evento]) => evento === 'whatsapp_triagem_encerrada'));
@@ -391,7 +391,7 @@ test('triagem pronta encerra com texto fixo, resumo e prazo, sem perguntas', asy
   await enviarMensagem(env, 'wamid.2', 'Metalúrgica Teste');
   const enviada = chamadas.enviadas[1];
   assert.equal(enviada.texto, [
-    'Obrigado! Já tenho as informações para a equipe comercial da WG Hidráulica avaliar o seu pedido.',
+    'Obrigado! Já tenho as informações para a equipe comercial da Hidráulica Modelo avaliar o seu pedido.',
     '', 'Resumo:', '• Empresa: Metalúrgica Teste',
     '• Serviço: Reforma', '• Aplicação: Prensa hidráulica', '• Quantidade: 2', '• Medidas: Haste 50 mm',
     '• Problema: Vazamento na vedação', '• Prazo desejado: 15 dias',
@@ -418,7 +418,7 @@ test('pedido de atendente encerra com o resumo quando há dados e sem resumo qua
   assert.match(primeira, /^Certo! Vou encaminhar sua conversa para a equipe comercial/);
   assert.match(primeira, /• Aplicação: Escavadeira/);
   assert.match(primeira, /• Prazo desejado: 30 anos/, 'pedido de atendente encerra mesmo com prazo improvável');
-  assert.equal(segunda, 'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.');
+  assert.equal(segunda, 'Certo! Vou encaminhar sua conversa para a equipe comercial da Hidráulica Modelo, que vai continuar o atendimento por este WhatsApp.');
   for (const texto of [primeira, segunda]) assert.doesNotMatch(texto, /\?/);
   assert.equal(comDados.DB.linhas('conversas')[0].pediu_atendente, 1);
 });
@@ -625,7 +625,7 @@ test('conversa gravada antes da correção, com nao_sei nos campos livres, é li
   await enviarMensagem(env, 'wamid.1', 'quanto custa?');
   assert.match(chamadas.gemini[0].systemInstruction.parts[0].text, /"aplicacao":"","quantidade":"","medidas":"","problema":""/);
   // Sem nenhum dado real, o pedido de atendente encerra sem resumo.
-  assert.equal(chamadas.enviadas[0].texto, 'Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica, que vai continuar o atendimento por este WhatsApp.');
+  assert.equal(chamadas.enviadas[0].texto, 'Certo! Vou encaminhar sua conversa para a equipe comercial da Hidráulica Modelo, que vai continuar o atendimento por este WhatsApp.');
 });
 
 // Menu do pedido durante o silêncio de 24 horas.
@@ -682,7 +682,7 @@ test('mensagem durante o silêncio recebe o menu com os dois botões', async (t)
   assert.equal(menu.tipo, 'interactive');
   assert.deepEqual(menu.corpo.interactive, {
     type: 'button',
-    body: { text: 'Seu pedido já foi recebido, e a equipe comercial da WG Hidráulica vai responder por aqui. Se quiser, você pode acrescentar uma informação ao pedido ou começar uma nova solicitação.' },
+    body: { text: 'Seu pedido já foi recebido, e a equipe comercial da Hidráulica Modelo vai responder por aqui. Se quiser, você pode acrescentar uma informação ao pedido ou começar uma nova solicitação.' },
     action: { buttons: [
       { type: 'reply', reply: { id: 'adicionar_informacao', title: 'Adicionar informação' } },
       { type: 'reply', reply: { id: 'nova_solicitacao', title: 'Nova solicitação' } },
@@ -1294,7 +1294,7 @@ test('triagem encerrada cria a solicitação no Supabase depois de responder o c
     'Serviço: Reforma', 'Aplicação/equipamento: Prensa', 'Quantidade: 2', 'Medidas/identificação: Haste 50 mm',
     'Problema: Vazamento', 'Prazo desejado pelo cliente: 15 dias',
     'Triagem concluída pelo chatbot. Confirme os dados com o cliente pelo WhatsApp.',
-    'Preço, compatibilidade e prazo de entrega dependem de avaliação da equipe WG.',
+    'Preço, compatibilidade e prazo de entrega dependem de avaliação da equipe da Hidráulica Modelo.',
   ].join('\n'));
   assert.ok(chamadas.ordem.lastIndexOf('whatsapp') < chamadas.ordem.indexOf('supabase:criar_solicitacao_whatsapp'),
     'o cliente recebe o encerramento antes do envio ao painel');
@@ -1820,7 +1820,7 @@ test('número solto: aplicação só com número pede esclarecimento; prazo com 
 // Atendimento humano (migração 0007): histórico, modo da conversa e API do painel.
 
 const segredoDoPainel = 'c'.repeat(64);
-const atendente = 'equipe@wghidraulica.com.br';
+const atendente = 'equipe@example.com';
 const historico = (env) => env.DB.linhas('mensagens_whatsapp');
 const atendimentoDe = (env, n = numero) => env.DB.linhas('atendimentos').find((a) => a.numero === n);
 const postarMensagem = async (env, mensagem) => { await postar(env, avisoDeMensagens([mensagem])).concluir(); };
@@ -2057,7 +2057,7 @@ test('pedido de atendente pelo Gemini (preço): desligado, mantém o encaminhame
   await enviarMensagem(env, 'wamid.1', 'quanto custa a reforma da prensa?');
   assert.equal(chamadas.enviadas.length, 1);
   assert.equal(chamadas.enviadas[0].texto, [
-    'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.', '',
+    'Certo! Um atendente da Hidráulica Modelo vai continuar esta conversa por aqui.', '',
     'Resumo do que você me contou:', '• Serviço: Reforma', '• Aplicação: prensa', '• Quantidade: não informado',
     '• Medidas: não informado', '• Problema: não informado', '• Prazo desejado: não informado',
   ].join('\n'));
@@ -2094,7 +2094,7 @@ test('pedido de atendente no meio da triagem encerra sem o Gemini: ligado, aguar
   await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
   assert.equal(chamadas.gemini.length, 0, 'o Gemini não é consultado');
   assert.equal(chamadas.enviadas[0].texto, [
-    'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.', '',
+    'Certo! Um atendente da Hidráulica Modelo vai continuar esta conversa por aqui.', '',
     'Resumo do que você me contou:', '• Serviço: Reforma', '• Aplicação: prensa', '• Quantidade: não informado',
     '• Medidas: não informado', '• Problema: não informado', '• Prazo desejado: não informado',
   ].join('\n'));
@@ -2116,7 +2116,7 @@ test('pedido de atendente no meio da triagem encerra sem o Gemini: ligado, aguar
   const rede = simularRede(t, { gemini: geminiForaDoAr });
   await enviarMensagem(desligado, 'wamid.1', 'ATENDENTE!');
   assert.equal(rede.chamadas.gemini.length, 0);
-  assert.match(rede.chamadas.enviadas[0].texto, /^Certo! Vou encaminhar sua conversa para a equipe comercial da WG Hidráulica/);
+  assert.match(rede.chamadas.enviadas[0].texto, /^Certo! Vou encaminhar sua conversa para a equipe comercial da Hidráulica Modelo/);
   assert.match(rede.chamadas.enviadas[0].texto, /• Aplicação: prensa/);
   assert.equal(atendimentoDe(desligado).modo, 'bot');
   assert.notEqual(desligado.DB.linhas('conversas')[0].encerrada_em, null);
@@ -2128,6 +2128,7 @@ test('pedido de atendente no código: só a frase inteira vale; menções a aten
     'falar com uma pessoa', 'quero um vendedor', 'Boa tarde, gostaria de falar com um atendente, por favor',
     'pode me passar para um atendente?', 'tem como falar com uma pessoa de verdade?', 'Posso falar com alguém da equipe?',
     'Falar com o comercial', 'me transfere pra um humano', 'preciso de um atendente urgente',
+    'quero falar com alguém da WG', 'quero falar com alguém da HM', 'Posso falar com alguém da Modelo?',
   ];
   const outras = [
     'o atendente já me ligou', 'não quero falar com atendente', 'uma pessoa', 'pessoa física', 'alguém', 'tem alguém aí?',
@@ -2155,7 +2156,7 @@ test('pedido de atendente nas 24 horas depois do encerramento: ligado, aguarda a
   assert.equal(chamadas.enviadas.at(-1).tipo, 'interactive');
   const consultas = chamadas.gemini.length;
   await enviarMensagem(env, 'wamid.3', 'Quero falar com um atendente');
-  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.');
+  assert.equal(chamadas.enviadas.at(-1).texto, 'Certo! Um atendente da Hidráulica Modelo vai continuar esta conversa por aqui.');
   assert.equal(chamadas.gemini.length, consultas, 'o Gemini não é consultado');
   assert.equal(atendimentoDe(env).modo, 'aguardando');
   assert.equal(historico(env).at(-1).autor, 'sistema');
@@ -2277,7 +2278,7 @@ test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o 
   assert.ok(!JSON.stringify(conversa.corpo).includes(numero), 'o painel recebe a conversa sem o número');
 
   agora += 60_000;
-  const assumida = await chamarPainel(env, 'POST', rotaDaSolicitacao('assumir'), { atendente_email: ' Equipe@WGHidraulica.com.br ' });
+  const assumida = await chamarPainel(env, 'POST', rotaDaSolicitacao('assumir'), { atendente_email: ' Equipe@Example.com ' });
   assert.deepEqual(assumida, { status: 200, corpo: { modo: 'humano', atendente_email: atendente } });
   assert.equal(atendimentoDe(env).modo_desde, agora);
 
@@ -2286,14 +2287,14 @@ test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o 
   agora += 60_000;
   const chave = randomUUID();
   const enviada = await chamarPainel(env, 'POST', rotaDaSolicitacao('mensagens'), {
-    texto: '  Olá, sou da equipe da WG. Qual o diâmetro da haste?  ', idempotencia: chave, atendente_email: atendente,
+    texto: '  Olá, sou da equipe da Hidráulica Modelo. Qual o diâmetro da haste?  ', idempotencia: chave, atendente_email: atendente,
   });
   assert.equal(enviada.status, 200);
   assert.deepEqual([enviada.corpo.repetida, enviada.corpo.mensagem.autor, enviada.corpo.mensagem.entrega, enviada.corpo.mensagem.atendente_email],
     [false, 'atendente', 'enviada', atendente]);
   assert.deepEqual(chamadas.enviadas.at(-1).corpo, {
     messaging_product: 'whatsapp', recipient_type: 'individual', to: numero,
-    type: 'text', text: { preview_url: false, body: 'Olá, sou da equipe da WG. Qual o diâmetro da haste?' },
+    type: 'text', text: { preview_url: false, body: 'Olá, sou da equipe da Hidráulica Modelo. Qual o diâmetro da haste?' },
   });
   // A mesma chave não envia de novo.
   const repetida = await chamarPainel(env, 'POST', rotaDaSolicitacao('mensagens'), { texto: 'outro texto', idempotencia: chave, atendente_email: atendente });
@@ -2314,7 +2315,7 @@ test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o 
     { role: 'user', content: 'Preciso reformar um cilindro' },
     { role: 'assistant', content: 'Qual a aplicação do cilindro?' },
     { role: 'user', content: 'É para uma prensa de 200 toneladas' },
-    { role: 'assistant', content: '[Atendente] Olá, sou da equipe da WG. Qual o diâmetro da haste?' },
+    { role: 'assistant', content: '[Atendente] Olá, sou da equipe da Hidráulica Modelo. Qual o diâmetro da haste?' },
     { role: 'user', content: 'Diâmetro 80 mm' },
   ]);
 
@@ -2323,7 +2324,7 @@ test('assumir, conversar pelo painel e devolver: o bot continua a triagem com o 
   assert.equal(chamadas.gemini.length, 2);
   const contexto = chamadas.gemini[1].contents;
   assert.deepEqual(contexto.slice(-2), [
-    { role: 'model', parts: [{ text: '[Atendente] Olá, sou da equipe da WG. Qual o diâmetro da haste?' }] },
+    { role: 'model', parts: [{ text: '[Atendente] Olá, sou da equipe da Hidráulica Modelo. Qual o diâmetro da haste?' }] },
     { role: 'user', parts: [{ text: 'Diâmetro 80 mm\nPreciso em 15 dias' }] },
   ]);
   assert.match(chamadas.gemini[1].systemInstruction.parts[0].text, /\[Atendente\]/);
@@ -2635,7 +2636,7 @@ test('pedido de atendente depois do encerramento: um e-mail para a equipe, com r
   const [email] = chamadas.emails;
   const atendimento = atendimentoDe(env);
   assert.equal(email.chave, atendimento.aviso_chave, 'a chave do Resend é a do aviso');
-  assert.equal(email.from, 'WG Hidráulica <onboarding@resend.dev>');
+  assert.equal(email.from, 'Hidráulica Modelo <onboarding@resend.dev>');
   assert.deepEqual(email.to, ['equipe.wg.teste@gmail.com']);
   assert.equal(email.subject, 'Cliente aguardando atendente no WhatsApp — Cliente WhatsApp');
   assert.equal(email.text, [
@@ -2673,7 +2674,7 @@ test('pedido de atendente que encerra a triagem: o aviso sai na hora, depois da 
   await enviarMensagem(env, 'wamid.1', 'Quero falar com um atendente');
   assert.deepEqual(chamadas.ordem, ['whatsapp', 'supabase:criar_solicitacao_whatsapp', 'resend'],
     'mensagem ao cliente, primeira tentativa da solicitação e o aviso logo em seguida');
-  assert.equal(chamadas.enviadas[0].texto, 'Certo! Um atendente da WG Hidráulica vai continuar esta conversa por aqui.');
+  assert.equal(chamadas.enviadas[0].texto, 'Certo! Um atendente da Hidráulica Modelo vai continuar esta conversa por aqui.');
   // A solicitação nova (e o e-mail "Nova solicitação" do site) continua, com a descrição de quem aguarda.
   assert.match(chamadas.supabase[0].body.p_descricao, /\nCliente aguardando atendente nesta conversa do WhatsApp \(bot pausado\)\.\n/);
   assert.equal(chamadas.emails.length, 1);

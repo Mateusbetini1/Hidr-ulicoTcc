@@ -179,7 +179,7 @@ deve ser adicionada ao workflow, ao `.env.local` da aplicação ou ao Git.
 4. informe `Bearer SUA_CHAVE` no campo de valor e salve a credencial;
 5. associe a credencial ao nó `Notificar equipe por e-mail`;
 6. durante o desenvolvimento, configure `WG_NOTIFICACAO_REMETENTE` com o remetente
-   de teste `WG Hidráulica <onboarding@resend.dev>` e `WG_NOTIFICACAO_DESTINATARIO`
+   de teste `Hidráulica Modelo <onboarding@resend.dev>` e `WG_NOTIFICACAO_DESTINATARIO`
    com o endereço da conta Resend;
 7. execute um teste e habilite o nó apenas após confirmar o recebimento.
 

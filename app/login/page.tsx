@@ -1,5 +1,6 @@
 import Image from 'next/image';
 import Link from 'next/link';
+import { MARCA_NOME } from '../lib/marca';
 
 export const metadata = { title: 'Entrar' };
 
@@ -19,8 +20,8 @@ export default async function LoginPage({
   return (
     <main className="login-page">
       <section className="login-brand">
-        <Link className="public-logo inverse" href="/" aria-label="WG Hidráulica, início">
-          <Image src="/logo-wg-inverse.png" alt="WG Hidráulica" width={1000} height={311} priority />
+        <Link className="public-logo inverse" href="/" aria-label={`${MARCA_NOME}, início`}>
+          <Image src="/logo-inverse.png" alt={MARCA_NOME} width={1000} height={311} priority />
         </Link>
         <div>
           <p className="public-kicker">Área restrita</p>

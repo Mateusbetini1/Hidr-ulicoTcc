@@ -1,4 +1,5 @@
 import { PageHero, PublicFooter, PublicHeader } from '../components/public-shell';
+import { MARCA_SIGLA } from '../lib/marca';
 
 export const metadata = { title: 'Produtos e serviços' };
 
@@ -12,7 +13,7 @@ const catalog: [string, string | null, string][] = [
 ];
 
 export default function ProdutosPage() {
-  return <main className="public-site"><PublicHeader/><PageHero eyebrow="Soluções hidráulicas" title="Produtos e serviços" text="Projetamos, fabricamos e recuperamos cilindros para diferentes setores e condições de trabalho." banner="/images/banners/banner_produtos.webp"/><section className="catalog-section"><div className="filter-row"><span className="active">Todos</span><span>Agrícola</span><span>Industrial</span><span>Rodoviário</span><span>Serviços</span></div><div className="catalog-grid">{catalog.map(([item,image,alt],index)=><article key={item}>{image?<img className="catalog-image" src={image} alt={alt} width={784} height={460} loading="lazy" decoding="async"/>:<div className={`catalog-image product-${(index%3)+1}`}>WG</div>}<h2>{item}</h2><p>Configuração técnica definida conforme curso, força e aplicação.</p><a href="/contato">Solicitar orçamento →</a></article>)}</div></section>
+  return <main className="public-site"><PublicHeader/><PageHero eyebrow="Soluções hidráulicas" title="Produtos e serviços" text="Projetamos, fabricamos e recuperamos cilindros para diferentes setores e condições de trabalho." banner="/images/banners/banner_produtos.webp"/><section className="catalog-section"><div className="filter-row"><span className="active">Todos</span><span>Agrícola</span><span>Industrial</span><span>Rodoviário</span><span>Serviços</span></div><div className="catalog-grid">{catalog.map(([item,image,alt],index)=><article key={item}>{image?<img className="catalog-image" src={image} alt={alt} width={784} height={460} loading="lazy" decoding="async"/>:<div className={`catalog-image product-${(index%3)+1}`}>{MARCA_SIGLA}</div>}<h2>{item}</h2><p>Configuração técnica definida conforme curso, força e aplicação.</p><a href="/contato">Solicitar orçamento →</a></article>)}</div></section>
 
     {/* TODO: as duas fotos são de cilindros diferentes (do mesmo tipo). Trocar pelas fotos da MESMA
         peça — mesma angulação e mesmo fundo, uma na chegada e outra na saída — assim que a empresa

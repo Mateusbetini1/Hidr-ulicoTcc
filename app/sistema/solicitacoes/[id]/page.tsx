@@ -3,6 +3,7 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { RequestDetail } from '../../../components/request-detail';
 import { getAdminEmail } from '../../../lib/admin-auth';
+import { MARCA_NOME } from '../../../lib/marca';
 import { Solicitacao, supabaseDashboardRpc } from '../../../lib/supabase-dashboard';
 
 export const metadata = { title: 'Detalhes da solicitação' };
@@ -22,7 +23,7 @@ export default async function SolicitacaoPage({
     return (
       <main className="access-denied">
         <span className="brand-mark">
-          <Image src="/logo-wg-mark.png" alt="WG Hidráulica" width={400} height={125} />
+          <Image src="/logo-mark.png" alt={MARCA_NOME} width={400} height={125} />
         </span>
         <p className="public-kicker">Área restrita</p>
         <h1>Acesso não autorizado</h1>
@@ -45,7 +46,7 @@ export default async function SolicitacaoPage({
     return (
       <main className="access-denied">
         <span className="brand-mark">
-          <Image src="/logo-wg-mark.png" alt="WG Hidráulica" width={400} height={125} />
+          <Image src="/logo-mark.png" alt={MARCA_NOME} width={400} height={125} />
         </span>
         <p className="public-kicker">Conexão indisponível</p>
         <h1>Não foi possível carregar</h1>
@@ -61,7 +62,7 @@ export default async function SolicitacaoPage({
     return (
       <main className="access-denied">
         <span className="brand-mark">
-          <Image src="/logo-wg-mark.png" alt="WG Hidráulica" width={400} height={125} />
+          <Image src="/logo-mark.png" alt={MARCA_NOME} width={400} height={125} />
         </span>
         <p className="public-kicker">Solicitação</p>
         <h1>Registro não encontrado</h1>

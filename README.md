@@ -1,6 +1,6 @@
-# Sistema Web — WG Hidráulica
+# Sistema Web — Hidráulica Modelo
 
-Projeto desenvolvido como Trabalho de Conclusão de Curso para centralizar o atendimento comercial da WG Hidráulica. A solução reúne um site institucional, um formulário de solicitação de orçamento e um painel interno que acompanha o andamento de cada atendimento.
+Projeto desenvolvido como Trabalho de Conclusão de Curso para centralizar o atendimento comercial de uma fabricante de cilindros hidráulicos, apresentada com a marca fictícia Hidráulica Modelo. A solução reúne um site institucional, um formulário de solicitação de orçamento e um painel interno que acompanha o andamento de cada atendimento.
 
 ## O que já funciona
 
@@ -87,7 +87,7 @@ public/          Imagens e ícones públicos
 
 A página `/atendimento` oferece um chatbot de triagem que conversa sobre a necessidade técnica, organiza os campos com saída estruturada e solicita revisão antes do envio para o painel. O site encaminha as mensagens ao n8n local, que consulta o Gemini 3.5 Flash-Lite. O formulário de contato continua disponível como alternativa. A integração permanece desativada até configurar a chave gratuita do Gemini e os limites de uso. Consulte [Triagem comercial](docs/triagem-comercial.md).
 
-1. configurar os dados cadastrais completos da WG Hidráulica;
+1. configurar os dados cadastrais completos da empresa;
 2. integrar notificações e automações com n8n;
 3. conectar o atendimento automatizado e os agendamentos descritos no artigo;
 4. adicionar testes automatizados e indicadores históricos.

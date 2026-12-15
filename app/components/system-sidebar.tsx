@@ -4,6 +4,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import { MARCA_NOME } from "../lib/marca";
 import { PainelAvisos } from "./painel-avisos";
 
 function initials(value: string) {
@@ -78,10 +79,10 @@ export function SystemSidebar({ adminEmail }: { adminEmail: string }) {
       <a className="skip-link" href="#conteudo">Pular para o conteúdo</a>
       <div className="brand">
         <span className="brand-mark">
-          <Image src="/logo-wg-mark.png" alt="" width={400} height={125} />
+          <Image src="/logo-mark.png" alt="" width={400} height={125} />
         </span>
         <span>
-          WG Hidráulica<small>Central comercial</small>
+          {MARCA_NOME}<small>Central comercial</small>
         </span>
       </div>
       <nav aria-label="Navegação principal">
