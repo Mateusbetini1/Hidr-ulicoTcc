@@ -8,6 +8,24 @@
 export const WHATSAPP_WORKER_ORIGIN = 'https://wg-whatsapp-bot.mateus-betini.workers.dev';
 const timeoutMs = 12_000;
 
+type ServicoDoBot = { fetch(request: Request): Promise<Response> };
+
+// No Cloudflare, o site chama o bot pelo service binding WHATSAPP_BOT, que vai direto ao Worker
+// sem passar pelo endereço workers.dev. Sem o binding, ou fora do Workers (testes em Node), em que
+// cloudflare:workers não existe, a chamada usa a URL pública. O bot confere a assinatura pelo
+// caminho, não pelo host, por isso a mesma URL serve aos dois casos.
+async function bindingDoBot(): Promise<ServicoDoBot | null> {
+  try {
+    const { env } = await import('cloudflare:workers');
+    const servico: unknown = (env as Record<string, unknown> | undefined)?.WHATSAPP_BOT;
+    return typeof servico === 'object' && servico !== null && typeof (servico as ServicoDoBot).fetch === 'function'
+      ? servico as ServicoDoBot
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export type ModoAtendimento = 'bot' | 'aguardando' | 'humano';
 export type EntregaWhatsapp = 'enviando' | 'enviada' | 'entregue' | 'lida' | 'falhou';
 
@@ -68,7 +86,8 @@ export async function chamarWhatsappWorker(metodo: 'GET' | 'POST', caminho: stri
   const chave = segredo();
   const corpo = dados === undefined ? '' : JSON.stringify(dados);
   const instante = Math.floor(Date.now() / 1000);
-  const resposta = await fetch(`${WHATSAPP_WORKER_ORIGIN}${caminho}`, {
+  const url = `${WHATSAPP_WORKER_ORIGIN}${caminho}`;
+  const opcoes: RequestInit = {
     method: metodo,
     headers: {
       'X-Painel-Timestamp': String(instante),
@@ -79,7 +98,9 @@ export async function chamarWhatsappWorker(metodo: 'GET' | 'POST', caminho: stri
     cache: 'no-store',
     redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
-  });
+  };
+  const bot = await bindingDoBot();
+  const resposta = bot ? await bot.fetch(new Request(url, opcoes)) : await fetch(url, opcoes);
   const resultado: unknown = await resposta.json().catch(() => null);
   return {
     status: resposta.status,

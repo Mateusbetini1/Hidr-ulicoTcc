@@ -10,6 +10,7 @@ import {
   endMarkedContent,
   rgb,
 } from 'pdf-lib';
+import { MARCA_EMAIL_CONTATO, MARCA_NOME, MARCA_SIGLA } from './marca';
 import { formatBrlCents, moneyToCents, quoteSubtotalCents, quoteTotalCents } from './quote-money';
 import type { DadosProposta, ItemOrcamento, Solicitacao } from './supabase-dashboard';
 
@@ -109,8 +110,8 @@ function drawHeader(page: PDFPage, fonts: PdfFonts, proposalNumber: string) {
   page.drawRectangle({ x: 0, y: PAGE_HEIGHT - 106, width: PAGE_WIDTH, height: 106, color: NAVY });
   page.drawRectangle({ x: 0, y: PAGE_HEIGHT - 111, width: PAGE_WIDTH, height: 5, color: YELLOW });
   page.drawRectangle({ x: MARGIN, y: PAGE_HEIGHT - 72, width: 38, height: 38, color: YELLOW });
-  page.drawText('WG', { x: MARGIN + 9, y: PAGE_HEIGHT - 58, size: 13, font: fonts.bold, color: NAVY });
-  page.drawText('WG HIDRÁULICA', { x: MARGIN + 50, y: PAGE_HEIGHT - 47, size: 15, font: fonts.bold, color: rgb(1, 1, 1) });
+  page.drawText(MARCA_SIGLA, { x: MARGIN + 9, y: PAGE_HEIGHT - 58, size: 13, font: fonts.bold, color: NAVY });
+  page.drawText(MARCA_NOME.toUpperCase(), { x: MARGIN + 50, y: PAGE_HEIGHT - 47, size: 15, font: fonts.bold, color: rgb(1, 1, 1) });
   page.drawText('Soluções hidráulicas sob medida', { x: MARGIN + 50, y: PAGE_HEIGHT - 65, size: 8, font: fonts.regular, color: rgb(.75, .8, .88) });
   page.drawText('PROPOSTA COMERCIAL', { x: 385, y: PAGE_HEIGHT - 45, size: 11, font: fonts.bold, color: YELLOW });
   page.drawText(proposalNumber, { x: 385, y: PAGE_HEIGHT - 64, size: 8, font: fonts.regular, color: rgb(1, 1, 1) });
@@ -135,7 +136,7 @@ export async function createProposalPdf(
   const issuedAt = new Date();
   const expiresAt = new Date(issuedAt);
   expiresAt.setDate(expiresAt.getDate() + proposal.validade_dias);
-  const proposalNumber = `WG-${issuedAt.getFullYear()}-${request.id.slice(0, 8).toUpperCase()}`;
+  const proposalNumber = `${MARCA_SIGLA}-${issuedAt.getFullYear()}-${request.id.slice(0, 8).toUpperCase()}`;
   const dateFormat = new Intl.DateTimeFormat('pt-BR');
 
   let y = PAGE_HEIGHT - 150;
@@ -268,12 +269,12 @@ export async function createProposalPdf(
 
   document.getPages().forEach((currentPage, index) => {
     currentPage.drawLine({ start: { x: MARGIN, y: 35 }, end: { x: PAGE_WIDTH - MARGIN, y: 35 }, thickness: .7, color: LINE });
-    currentPage.drawText('WG Hidráulica | contato@wghidraulica.com.br', { x: MARGIN, y: 20, size: 7, font: fonts.regular, color: MUTED });
+    currentPage.drawText(`${MARCA_NOME} | ${MARCA_EMAIL_CONTATO}`, { x: MARGIN, y: 20, size: 7, font: fonts.regular, color: MUTED });
     currentPage.drawText(`Página ${index + 1} de ${document.getPageCount()}`, { x: PAGE_WIDTH - 105, y: 20, size: 7, font: fonts.regular, color: MUTED });
   });
 
   document.setTitle(`Proposta ${proposalNumber}`);
-  document.setAuthor('WG Hidráulica');
+  document.setAuthor(MARCA_NOME);
   document.setSubject(`Proposta comercial para ${request.empresa || request.cliente_nome}`);
   document.setCreationDate(issuedAt);
 

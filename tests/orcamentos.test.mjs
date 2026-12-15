@@ -21,6 +21,7 @@ function asModule(source) {
 const moneyUrl = await loadSource('../app/lib/quote-money.ts');
 const { formatBrlCents, quoteSubtotalCents, quoteTotalCents } = await import(moneyUrl);
 const { createProposalPdf } = await import(await loadSource('../app/lib/proposal-pdf.ts', {
+  './marca': await loadSource('../app/lib/marca.ts'),
   './quote-money': moneyUrl,
   'pdf-lib': import.meta.resolve('pdf-lib'),
 }));

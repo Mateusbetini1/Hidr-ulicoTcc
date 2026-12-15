@@ -1,4 +1,4 @@
--- Estrutura inicial do fluxo comercial da WG Hidráulica.
+-- Estrutura inicial do fluxo comercial da Hidráulica Modelo.
 -- Execute este arquivo no SQL Editor do projeto Supabase.
 
 create extension if not exists pgcrypto;

@@ -187,3 +187,38 @@ test('fim da janela de 24 horas aparece com o dia: hoje, amanhã ou a data', asy
   // Virada do ano: 31/12 para 01/01 continua "amanhã".
   assert.equal(fimDaJanela(new Date(2027, 0, 1, 8, 0).getTime(), new Date(2026, 11, 31, 20, 0).getTime()), 'amanhã, 08:00');
 });
+
+test('com o service binding WHATSAPP_BOT, a chamada vai assinada pelo binding, e não pela URL pública', async (t) => {
+  // Simula o módulo cloudflare:workers do runtime, com o binding WHATSAPP_BOT.
+  const runtime = 'data:text/javascript;base64,' + Buffer.from(
+    'export const env = { WHATSAPP_BOT: { fetch: (pedido) => globalThis.__bindingDoBot(pedido) } };',
+  ).toString('base64');
+  const comBinding = await import(await source('../app/lib/whatsapp-worker.ts', { 'cloudflare:workers': runtime }));
+  const recebidos = [];
+  globalThis.__bindingDoBot = async (pedido) => {
+    recebidos.push({
+      url: pedido.url,
+      options: {
+        method: pedido.method,
+        redirect: pedido.redirect,
+        cache: 'no-store',
+        body: await pedido.text(),
+        headers: {
+          'X-Painel-Timestamp': pedido.headers.get('x-painel-timestamp'),
+          'X-Painel-Assinatura': pedido.headers.get('x-painel-assinatura'),
+        },
+      },
+    });
+    return Response.json({ ok: true });
+  };
+  t.after(() => { delete globalThis.__bindingDoBot; });
+  const { chamadas } = await cenario(t, { worker: () => { throw new Error('não deve usar a URL pública'); } });
+
+  const caminho = `/painel/solicitacoes/${id}/mensagens`;
+  const corpo = { texto: 'Olá', idempotencia: randomUUID(), atendente_email: admin };
+  const resultado = await comBinding.chamarWhatsappWorker('POST', caminho, corpo);
+  assert.deepEqual(resultado, { status: 200, dados: { ok: true } });
+  assert.equal(chamadas.length, 0);
+  assert.equal(recebidos.length, 1);
+  conferirAssinatura(recebidos[0], 'POST', caminho, JSON.stringify(corpo));
+});

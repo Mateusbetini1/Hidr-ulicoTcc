@@ -9,7 +9,7 @@ import {
 
 const maxCaracteres = 4096;
 
-// Mensagem do atendente ao cliente, pelo WhatsApp da WG. A chave de idempotência é gerada pelo
+// Mensagem do atendente ao cliente, pelo WhatsApp da empresa. A chave de idempotência é gerada pelo
 // navegador e repetida nas novas tentativas, para a mensagem não sair duas vezes.
 export async function POST(
   request: Request,

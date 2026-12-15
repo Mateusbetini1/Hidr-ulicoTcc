@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { commercialStatusLabels, funnelStatuses } from '../lib/commercial-status';
 import type { Solicitacao } from '../lib/supabase-dashboard';
 import type { AtendimentoWhatsapp } from '../lib/whatsapp-worker';
+import { MARCA_NOME } from '../lib/marca';
 import { formatBrazilPhone } from '../lib/phone';
 import { OriginBadge } from './origin-badge';
 import { SystemSidebar } from './system-sidebar';
@@ -181,7 +182,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
         <span id="conteudo" className="skip-target" tabIndex={-1} />
         <header className="topbar">
           <div>
-            <p className="eyebrow">WG Hidráulica</p>
+            <p className="eyebrow">{MARCA_NOME}</p>
             <h1>Central comercial</h1>
             <p className="subtitle">Solicitações recebidas pelo site e pelo WhatsApp.</p>
           </div>

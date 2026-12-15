@@ -1,5 +1,6 @@
 import Image from 'next/image';
 import Link from 'next/link';
+import { MARCA_NOME } from '../lib/marca';
 import { PublicMobileMenu } from './public-mobile-menu';
 
 export function PublicHeader() {
@@ -7,8 +8,8 @@ export function PublicHeader() {
     <>
     <a className="skip-link" href="#conteudo">Pular para o conteúdo</a>
     <header className="public-header">
-      <Link className="public-logo" href="/" aria-label="WG Hidráulica, início">
-        <Image src="/logo-wg.png" alt="WG Hidráulica" width={1000} height={311} priority />
+      <Link className="public-logo" href="/" aria-label={`${MARCA_NOME}, início`}>
+        <Image src="/logo.png" alt={MARCA_NOME} width={1000} height={311} priority />
       </Link>
       <nav aria-label="Navegação do site">
         <Link href="/">Início</Link>
@@ -29,7 +30,7 @@ export function PublicFooter() {
   return (
     <footer className="public-footer">
       <div className="public-logo inverse">
-        <Image src="/logo-wg-inverse.png" alt="WG Hidráulica" width={1000} height={311} />
+        <Image src="/logo-inverse.png" alt={MARCA_NOME} width={1000} height={311} />
       </div>
       <p>Soluções hidráulicas para operações que não podem parar.</p>
       <div>

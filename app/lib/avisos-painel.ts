@@ -118,7 +118,7 @@ export async function pedirPermissaoDeNotificacao() {
 export function notificar(titulo: string, corpo: string, url: string, tag: string) {
   if (permissaoDeNotificacao() !== 'granted') return;
   try {
-    const aviso = new Notification(titulo, { body: corpo, tag, icon: '/logo-wg-mark.png' });
+    const aviso = new Notification(titulo, { body: corpo, tag, icon: '/icon-512.png' });
     aviso.onclick = () => {
       window.focus();
       window.location.href = url;

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAdminEmail } from "../../../../../lib/admin-auth";
+import { MARCA_SIGLA } from "../../../../../lib/marca";
 import { createProposalPdf } from "../../../../../lib/proposal-pdf";
 import {
   DadosProposta,
@@ -54,7 +55,7 @@ export async function GET(
     }
 
     const pdf = await createProposalPdf(selectedRequest, items, proposals[0]);
-    const filename = `proposta-wg-${id.slice(0, 8)}.pdf`;
+    const filename = `proposta-${MARCA_SIGLA.toLowerCase()}-${id.slice(0, 8)}.pdf`;
     const body = new Uint8Array(pdf).buffer;
 
     return new NextResponse(body, {

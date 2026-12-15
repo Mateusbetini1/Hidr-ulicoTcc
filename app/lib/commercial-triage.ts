@@ -1,4 +1,5 @@
 import { characterCount } from './character-count';
+import { MARCA_NOME } from './marca';
 
 export const serviceLabels = {
   fabricacao: 'Fabricação', manutencao: 'Manutenção', reforma: 'Reforma',
@@ -87,6 +88,6 @@ export function triageDescription(request: string, data: Triage): string {
     `Problema: ${data.problema || 'Não informado'}`,
     `Prazo desejado pelo cliente: ${data.prazoDesejado || 'Não informado'}`,
     `Pendências para análise: ${pending.join('; ') || 'Validar os dados técnicos com a equipe'}`,
-    'Preço, compatibilidade e prazo de entrega dependem de avaliação da equipe WG.',
+    `Preço, compatibilidade e prazo de entrega dependem de avaliação da equipe da ${MARCA_NOME}.`,
   ].join('\n');
 }
