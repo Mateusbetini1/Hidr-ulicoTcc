@@ -1,7 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { eventoSolicitacoes } from '../lib/avisos-painel';
 import { commercialStatusLabels, funnelStatuses } from '../lib/commercial-status';
 import type { Solicitacao } from '../lib/supabase-dashboard';
 import type { AtendimentoWhatsapp } from '../lib/whatsapp-worker';
@@ -62,6 +63,20 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
   const [error, setError] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [atendimentos, setAtendimentos] = useState<Record<string, AtendimentoWhatsapp>>({});
+  const atualizando = useRef(false);
+
+  // A lista se atualiza sozinha com a consulta dos avisos da barra lateral (a cada 15 a 30 segundos).
+  // Durante a troca de um status, a consulta é ignorada para não voltar o status antigo na tela.
+  useEffect(() => {
+    const aoReceber = (event: Event) => {
+      const lista = (event as CustomEvent<Solicitacao[]>).detail;
+      if (!Array.isArray(lista) || atualizando.current) return;
+      setSolicitacoes(lista);
+      setLoading(false);
+    };
+    window.addEventListener(eventoSolicitacoes, aoReceber);
+    return () => window.removeEventListener(eventoSolicitacoes, aoReceber);
+  }, []);
 
   useEffect(() => {
     let cancelado = false;
@@ -151,6 +166,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
   const maxFunnelValue = Math.max(1, ...funnel.map(({ value }) => value), ...closed.map(({ value }) => value));
 
   async function updateStatus(id: string, status: string) {
+    atualizando.current = true;
     setUpdatingId(id);
     setError('');
     try {
@@ -167,6 +183,7 @@ export function CommercialDashboard({ adminEmail }: { adminEmail: string }) {
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : 'Falha ao atualizar.');
     } finally {
+      atualizando.current = false;
       setUpdatingId(null);
     }
   }

@@ -6,7 +6,10 @@ const chavePreferencia = 'wg-avisos-painel';
 // Avisa os componentes desta aba quando a preferência muda (o evento "storage" só chega às outras abas).
 const eventoDaPreferencia = 'wg-avisos-painel-mudou';
 
-export type TipoAviso = 'aguardando' | 'mensagem';
+export type TipoAviso = 'aguardando' | 'mensagem' | 'nova';
+
+// Evento com a lista de solicitações consultada pelos avisos, para a lista do painel se atualizar sozinha.
+export const eventoSolicitacoes = 'wg:solicitacoes';
 
 // Sem armazenamento (modo privado): a escolha fica só na memória, até recarregar a página.
 let preferenciaEmMemoria: boolean | null = null;
@@ -81,6 +84,7 @@ function nota(ctx: AudioContext, frequencia: number, inicio: number, duracao: nu
 
 // "aguardando": dois "dim-dom" seguidos, para chamar a atenção.
 // "mensagem": um toque curto e mais baixo, para resposta do cliente na conversa assumida.
+// "nova": três notas suaves subindo, para uma solicitação nova (site ou WhatsApp).
 export async function tocarSom(tipo: TipoAviso) {
   const ctx = prepararSom();
   if (!ctx) return;
@@ -95,6 +99,10 @@ export async function tocarSom(tipo: TipoAviso) {
     nota(ctx, 660, 0.22, 0.55, 0.25);
     nota(ctx, 880, 0.95, 0.35, 0.25);
     nota(ctx, 660, 1.17, 0.55, 0.25);
+  } else if (tipo === 'nova') {
+    nota(ctx, 523, 0, 0.25, 0.14);
+    nota(ctx, 659, 0.15, 0.25, 0.14);
+    nota(ctx, 784, 0.3, 0.45, 0.14);
   } else {
     nota(ctx, 988, 0, 0.18, 0.16);
     nota(ctx, 1319, 0.12, 0.3, 0.16);
